@@ -9,8 +9,11 @@ Output
     code expects (path, label, track_id, split) plus metadata (genre, generator, loudness, ...).
 
 Shortcut controls (each one removes a way to tell AI from human without listening to the music):
-  * Format parity: every clip of both classes is encoded identically (codec, bitrate, channels).
-  * Bandwidth parity: a common sample rate (default 32 kHz) caps both classes at the same frequency.
+  * Format parity: SONICS AI songs are 16 kHz mono MP3 at ~37 kbps. Human clips are first put through
+    the same compression (16 kHz mono MP3, ~37 kbps average) so both classes carry the same codec
+    artefacts; then every clip of both classes is stored identically (lossless FLAC, 16 kHz, mono),
+    so no further lossy step is added to either class.
+  * Bandwidth parity: 16 kHz for both classes = the same 0-8 kHz content (AI audio has nothing above).
   * Genre balance (--balance): equal numbers of AI and human songs, and then clips, in every
     split x coarse genre; the AI side keeps its generator x SONICS-label mix within each genre.
   * Position parity: AI clips come from the same part of the song as the human sections
@@ -43,11 +46,13 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from .utils import AUDIO_EXTS, allocate, coarse_genre, genre_column, normalise_split
 
 FAKE_STRATA = ["generator", "sonics_label"]
+TAGS_FILE = "genre_tags.csv"  # written by tag_genres.py (one audio classifier for both classes)
 VOLUME_PATTERNS = {
     "mean": re.compile(r"mean_volume:\s*(-?[\d.]+|-inf) dB"),
     "max": re.compile(r"max_volume:\s*(-?[\d.]+|-inf) dB"),
@@ -72,6 +77,16 @@ def add_genres(frame: pd.DataFrame) -> None:
     frame["genre"] = raw.map(coarse_genre)
 
 
+def apply_genre_tags(frame: pd.DataFrame, tags_path: Path | None, keys: pd.Series) -> bool:
+    """Replace metadata genres with audio-tagger genres (keys: fake_<stem> / real_<youtube id>)."""
+    if tags_path is None or not Path(tags_path).is_file():
+        return False
+    tags = pd.read_csv(tags_path).drop_duplicates("key", keep="last").set_index("key")
+    frame["genre"] = keys.map(tags["genre"]).fillna("unknown")
+    frame["genre_raw"] = keys.map(tags["top_label"]).fillna("").astype(str)
+    return True
+
+
 def probe_duration(path: Path) -> float | None:
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
@@ -83,25 +98,27 @@ def probe_duration(path: Path) -> float | None:
         return None
 
 
-def segment_starts(duration: float, skip: float, k: int, seg: float, frac_start: float, frac_end: float) -> list[float]:
-    """Evenly spaced clip start times inside the middle of a region (avoids its edges)."""
-    if duration <= seg:
-        return [0.0]
-    lo = max(skip, duration * frac_start)
-    hi = min(duration, max(duration * frac_end, lo + seg))
-    if hi - lo < seg:
-        lo, hi = max(0.0, duration - seg), duration
-    last = hi - seg
-    if k == 1 or last <= lo:
-        return [round(lo, 2)]
-    step = (last - lo) / (k - 1)
-    starts = [lo + i * step for i in range(k)]
-    # Drop clips that would overlap heavily when the usable region is short.
-    kept = [starts[0]]
-    for start in starts[1:]:
-        if start - kept[-1] >= seg * 0.5:
-            kept.append(start)
-    return [round(s, 2) for s in kept]
+def clip_starts(duration: float, skip: float, region: tuple[float, float], k: int, seg: float,
+                frac_start: float, frac_end: float) -> list[float]:
+    """Start times of k NON-overlapping clips of `seg` seconds, or [] if the song is too short.
+
+    1. Preferred: evenly spaced in the middle of `region` (its first/last 10% left out as a buffer).
+    2. If the buffered region is too small (e.g. 32 s Udio songs): back-to-back clips, centred in the
+       song after its leading silence (`skip`), without the buffer.
+    3. Songs shorter than k * seg give no clips (skipped, same rule for both classes).
+    """
+    if k < 1 or duration < k * seg:
+        return []
+    lo, hi = region
+    inner_lo, inner_hi = lo + (hi - lo) * frac_start, lo + (hi - lo) * frac_end
+    if inner_hi - inner_lo >= k * seg:
+        if k == 1:
+            return [round(inner_lo + (inner_hi - inner_lo - seg) / 2, 2)]
+        step = (inner_hi - inner_lo - seg) / (k - 1)  # >= seg, so clips never overlap
+        return [round(inner_lo + i * step, 2) for i in range(k)]
+    start = skip if duration - skip >= k * seg else 0.0
+    first = start + (duration - start - k * seg) / 2
+    return [round(first + i * seg, 2) for i in range(k)]
 
 
 def clip_region(duration: float, skip: float, is_section_file: bool, section_start: float,
@@ -226,6 +243,64 @@ def balance_groups(reals: pd.DataFrame, fakes: pd.DataFrame, keys: list[str], se
     return pd.concat(kept_real), pd.concat(kept_fake)
 
 
+def song_groups(frame: pd.DataFrame) -> pd.Series:
+    """Songs that must share a split: AI songs from the same prompt (fake_<n>_suno_0 / _1) and
+    human songs by the same artist (so the model cannot recognise a voice it trained on)."""
+    is_ai = frame["label_int"] == 1
+    groups = "song:" + frame["key"].astype(str)
+    if "stem" in frame.columns:
+        prompt = frame["stem"].astype(str).str.extract(r"fake_(\d+)_", expand=False)
+        groups = groups.where(~(is_ai & prompt.notna()), "prompt:" + prompt.fillna(""))
+    if "artist" in frame.columns:
+        artist = frame["artist"].astype(str).str.strip().str.lower()
+        has_artist = ~is_ai & frame["artist"].notna() & ~artist.isin(["", "nan", "none"])
+        groups = groups.where(~has_artist, "artist:" + artist)
+    return groups
+
+
+def assign_splits(songs: pd.DataFrame, ratios: dict[str, float], seed: int,
+                  strata: tuple[str, ...] = ("label_int", "genre", "generator")) -> pd.Series:
+    """Group-aware stratified split.
+
+    Every stratum (class x genre x generator; humans have generator 'human') is divided into the
+    splits in the same proportions, and all songs of one group (see song_groups) land in the same
+    split. A group belongs to the stratum most of its songs belong to.
+    """
+    rng = np.random.default_rng(seed)
+    names = list(ratios)
+    weights = np.array([ratios[n] for n in names], dtype=float)
+    weights /= weights.sum()
+    group = songs["group"]
+    stratum = songs[list(strata)].astype(str).agg("|".join, axis=1)
+    group_stratum = stratum.groupby(group).agg(lambda s: s.value_counts().index[0])
+    group_size = group.value_counts()
+    assignment: dict[str, str] = {}
+    for _, members in group_stratum.groupby(group_stratum):
+        order = rng.permutation(members.index.to_numpy())
+        targets = weights * group_size[order].sum()
+        filled = np.zeros(len(names))
+        for g in order:  # largest groups first would be tighter; random order keeps it unbiased
+            i = int(np.argmax(targets - filled))
+            filled[i] += group_size[g]
+            assignment[g] = names[i]
+    return group.map(assignment)
+
+
+def split_report(songs: pd.DataFrame) -> None:
+    """Share of each genre (and AI generator) inside every split, per class."""
+    for label, name in ((0, "human"), (1, "AI")):
+        part = songs[songs["label_int"] == label]
+        if part.empty:
+            continue
+        table = pd.crosstab(part["genre"], part["split"], normalize="columns").mul(100).round(1)
+        print(f"{name}: % of each split per genre (columns should look alike)")
+        print(table)
+    ai = songs[songs["label_int"] == 1]
+    if len(ai):
+        print("AI: % of each split per generator")
+        print(pd.crosstab(ai["generator"], ai["split"], normalize="columns").mul(100).round(1))
+
+
 def limit_frame(frame: pd.DataFrame, limit: int | None, seed: int) -> pd.DataFrame:
     if limit is None or limit >= len(frame):
         return frame
@@ -252,7 +327,11 @@ def measure_clip(source: Path, start: float, args: argparse.Namespace) -> tuple[
     return parse_volumedetect(result.stderr)
 
 
-def encode_clip(source: Path, target: Path, start: float, args: argparse.Namespace) -> dict:
+CODEC_ARGS = {"flac": ["-c:a", "flac"], "wav": ["-c:a", "pcm_s16le"]}
+CODEC_EXT = {"flac": ".flac", "wav": ".wav", "mp3": ".mp3"}
+
+
+def encode_clip(source: Path, target: Path, start: float, args: argparse.Namespace, match_ai_codec: bool = False) -> dict:
     if target.is_file() and target.stat().st_size > 0:
         return {"status": "ok", "mean_db": None, "gain_db": None}
     mean_db, max_db = measure_clip(source, start, args)
@@ -268,13 +347,30 @@ def encode_clip(source: Path, target: Path, start: float, args: argparse.Namespa
     chain = [f"lowpass=f={args.lowpass}"] if args.lowpass else []
     if abs(gain) >= 0.01:
         chain.append(f"volume={gain:.2f}dB")
-    command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *_input_args(source, start, args)]
+    input_args = _input_args(source, start, args)
+    degraded = None
+    if match_ai_codec:
+        # Same compression the SONICS AI audio went through: 16 kHz mono MP3 at ~37 kbps (ABR).
+        degraded = target.with_name(target.stem + ".aicodec.mp3")
+        step = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *input_args,
+                "-ac", "1", "-ar", str(args.ai_sample_rate),
+                "-c:a", "libmp3lame", "-b:a", f"{args.ai_mp3_bitrate}k", "-abr", "1", str(degraded)]
+        result = subprocess.run(step, capture_output=True, text=True)
+        if result.returncode != 0 or not degraded.is_file():
+            degraded.unlink(missing_ok=True)
+            return {"status": "failed", "error": "codec matching: " + (result.stderr.strip()[:180] or "ffmpeg failed")}
+        input_args = ["-i", str(degraded)]
+    command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *input_args]
     if chain:
         command += ["-af", ",".join(chain)]
     command += ["-ac", str(args.channels), "-ar", str(args.sample_rate)]
-    command += ["-c:a", "libmp3lame", "-b:a", f"{args.bitrate}k"] if args.codec == "mp3" else ["-c:a", "pcm_s16le"]
+    command += ["-c:a", "libmp3lame", "-b:a", f"{args.bitrate}k"] if args.codec == "mp3" else CODEC_ARGS[args.codec]
     tmp = target.with_name(target.stem + ".part" + target.suffix)
-    result = subprocess.run(command + [str(tmp)], capture_output=True, text=True)
+    try:
+        result = subprocess.run(command + [str(tmp)], capture_output=True, text=True)
+    finally:
+        if degraded is not None:
+            degraded.unlink(missing_ok=True)
     if result.returncode != 0 or not tmp.is_file():
         tmp.unlink(missing_ok=True)
         return {"status": "failed", "error": result.stderr.strip()[:200] or "ffmpeg failed"}
@@ -288,11 +384,13 @@ def plan_song(row: pd.Series, args: argparse.Namespace) -> list[dict]:
     if duration is None or duration < 1.0:
         return []
     is_section = bool(row["label_int"] == 0 and duration <= 1.5 * args.section_seconds)
-    lo, hi = clip_region(duration, float(row["skip"]), is_section, args.section_start, args.section_seconds)
-    skip = 0.0 if args.section_seconds > 0 else float(row["skip"])
-    starts = [round(lo + s, 2) for s in segment_starts(hi - lo, skip, args.segments_per_song, args.segment_seconds,
-                                                      args.start_fraction, args.end_fraction)]
-    ext = ".mp3" if args.codec == "mp3" else ".wav"
+    skip = 0.0 if is_section else float(row["skip"])
+    region = clip_region(duration, skip, is_section, args.section_start, args.section_seconds)
+    starts = clip_starts(duration, skip, region, args.segments_per_song, args.segment_seconds,
+                         args.start_fraction, args.end_fraction)
+    if not starts:
+        return []  # shorter than segments_per_song x segment_seconds
+    ext = CODEC_EXT[args.codec]
     folder = args.out_dir / ("fake" if row["label_int"] else "real")
     return [
         {
@@ -326,6 +424,12 @@ def main() -> None:
     parser.add_argument("--balance", action="store_true",
                         help="Equal AI and human songs AND clips per split x genre (AI keeps generator x label mix)")
     parser.add_argument("--no-genre-balance", action="store_true", help="With --balance, balance per split only")
+    parser.add_argument("--resplit", action="store_true",
+                        help="Ignore the SONICS split: new train/val/test with the same genre (and AI generator) "
+                             "proportions in every split; same prompt / same artist always in one split")
+    parser.add_argument("--split-ratios", type=float, nargs=3, default=[0.8, 0.1, 0.1], metavar=("TRAIN", "VAL", "TEST"))
+    parser.add_argument("--genre-tags", type=Path, help=f"Audio genre tags CSV (default <sonics-root>/{TAGS_FILE})")
+    parser.add_argument("--ignore-genre-tags", action="store_true", help="Use CSV metadata genres instead of audio tags")
     parser.add_argument("--limit-real", type=int, help="Max human songs (stratified by split)")
     parser.add_argument("--limit-fake", type=int, help="Max AI songs (stratified by split); ignored with --balance")
     parser.add_argument("--algorithms", nargs="+", help="Keep only these generators, e.g. suno_v3.5 udio_130")
@@ -340,11 +444,15 @@ def main() -> None:
                         help="Length of that region; must match the downloader. 0 = use the whole song")
     parser.add_argument("--start-fraction", type=float, default=0.10, help="Ignore the first part of the region")
     parser.add_argument("--end-fraction", type=float, default=0.90, help="Ignore the last part of the region")
-    parser.add_argument("--codec", choices=["mp3", "wav"], default="mp3")
-    parser.add_argument("--bitrate", type=int, default=128, help="MP3 kbps, identical for both classes")
-    parser.add_argument("--sample-rate", type=int, default=32000,
-                        help="Common rate for BOTH classes. Resampling is a steep low-pass at rate/2, so 32000 "
-                             "caps every clip at 16 kHz. Set it to 2x the lowest bandwidth profile_audio reports")
+    parser.add_argument("--codec", choices=["flac", "wav", "mp3"], default="flac",
+                        help="Storage format of the clips (flac = lossless, adds no artefacts to either class)")
+    parser.add_argument("--bitrate", type=int, default=128, help="Only for --codec mp3")
+    parser.add_argument("--no-codec-match", action="store_true",
+                        help="Do NOT put human clips through the AI audio's MP3 compression first")
+    parser.add_argument("--ai-sample-rate", type=int, default=16000, help="Sample rate of the SONICS AI MP3s")
+    parser.add_argument("--ai-mp3-bitrate", type=int, default=37, help="Average kbps of the SONICS AI MP3s")
+    parser.add_argument("--sample-rate", type=int, default=16000,
+                        help="Common rate for BOTH classes (16000 = the SONICS AI audio's rate; content 0-8 kHz)")
     parser.add_argument("--channels", type=int, default=1, choices=[1, 2], help="1 = mono (the pipeline uses mono anyway)")
     parser.add_argument("--lowpass", type=int, help="Optional extra (gentle) low-pass in Hz for BOTH classes")
     parser.add_argument("--loudness-target", type=float, default=-20.0, help="RMS level (dBFS) every clip is set to")
@@ -366,16 +474,42 @@ def main() -> None:
     reals = limit_frame(load_reals(args.sonics_root, args.real_dir, args.keep_instrumentals, args.min_year),
                         args.limit_real, args.seed)
     fakes = load_fakes(args.sonics_root, args.algorithms, args.labels, args.keep_instrumentals)
-    reals = reals[reals["split"].isin(["train", "val", "test"])]
-    fakes = fakes[fakes["split"].isin(["train", "val", "test"])]
+    min_seconds = args.segments_per_song * args.segment_seconds
+    song_seconds = pd.to_numeric(column(fakes, "duration", float("nan")), errors="coerce")
+    too_short = song_seconds < min_seconds
+    if too_short.any():
+        print(f"AI songs: skipped {int(too_short.sum())} shorter than {min_seconds:.0f} s "
+              f"({args.segments_per_song} x {args.segment_seconds:.0f} s clips would not fit)")
+        fakes = fakes[~too_short]
+    if not args.resplit:
+        reals = reals[reals["split"].isin(["train", "val", "test"])].copy()
+        fakes = fakes[fakes["split"].isin(["train", "val", "test"])].copy()
+    tags_path = None if args.ignore_genre_tags else (args.genre_tags or args.sonics_root / TAGS_FILE)
+    if apply_genre_tags(reals, tags_path, reals["key"]) and apply_genre_tags(fakes, tags_path, fakes["key"]):
+        untagged = int((reals["genre"] == "unknown").sum() + (fakes["genre"] == "unknown").sum())
+        print(f"Genres from audio tags ({tags_path}); {untagged} songs not tagged yet -> 'unknown'")
+    else:
+        print("Genres from CSV metadata (no genre_tags.csv; run tag_genres for comparable labels)")
 
     balance_keys = ["split"]
+    known = lambda f: (f["genre"] != "unknown").mean() if len(f) else 0.0  # noqa: E731
+    genre_ok = not args.no_genre_balance and known(reals) >= 0.5 and known(fakes) >= 0.5
+    if args.balance and not genre_ok and not args.no_genre_balance:
+        print("WARNING: genre labels missing for one class; balancing per split only (run tag_genres).")
+    if args.resplit:
+        if args.balance and genre_ok:
+            # Equal AI/human per genre first, so every split inherits the same genre mix for both classes.
+            before = (len(reals), len(fakes))
+            reals, fakes = balance_groups(reals, fakes, ["genre"], args.seed)
+            print(f"Balanced per genre: human {before[0]} -> {len(reals)}, AI {before[1]} -> {len(fakes)}")
+        both = pd.concat([reals, fakes], ignore_index=True)
+        both["group"] = song_groups(both)
+        both["split"] = assign_splits(both, dict(zip(["train", "val", "test"], args.split_ratios)), args.seed)
+        reals, fakes = both[both["label_int"] == 0].copy(), both[both["label_int"] == 1].copy()
+        print(f"New split (ratios {args.split_ratios}); same prompt / same artist kept in one split")
     if args.balance:
-        known = lambda f: (f["genre"] != "unknown").mean() if len(f) else 0.0  # noqa: E731
-        if not args.no_genre_balance and known(reals) >= 0.5 and known(fakes) >= 0.5:
+        if genre_ok:
             balance_keys = ["split", "genre"]
-        elif not args.no_genre_balance:
-            print("WARNING: genre labels missing for one class; balancing per split only (run the audit).")
         before = (len(reals), len(fakes))
         reals, fakes = balance_groups(reals, fakes, balance_keys, args.seed)
         print(f"Balanced per {' x '.join(balance_keys)}: human {before[0]} -> {len(reals)}, AI {before[1]} -> {len(fakes)}")
@@ -389,6 +523,7 @@ def main() -> None:
     print("Songs per coarse genre:")
     print(genre_table(songs, "label_int"))
     print("AI generators:", fakes["generator"].value_counts().to_dict())
+    split_report(songs)
 
     if args.dry_run:
         for _, row in songs.sample(n=min(6, len(songs)), random_state=args.seed).iterrows():
@@ -405,12 +540,18 @@ def main() -> None:
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         for planned in pool.map(lambda r: plan_song(r[1], args), songs.iterrows()):
             clips.extend(planned)
+    planned_songs = {clip["track_id"] for clip in clips}
+    unplanned = songs[~songs["key"].isin(planned_songs)]
+    if len(unplanned):
+        print("Songs skipped (too short or unreadable), by class (0 = human, 1 = AI):",
+              unplanned["label_int"].value_counts().to_dict())
 
     print(f"Encoding {len(clips)} clips with {args.workers} workers...", flush=True)
     counts = {"failed": 0, "silent": 0}
     done_clips = []
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = {pool.submit(encode_clip, c["source"], c["target"], c["start"], args): c for c in clips}
+        futures = {pool.submit(encode_clip, c["source"], c["target"], c["start"], args,
+                               c["label"] == 0 and not args.no_codec_match): c for c in clips}
         for count, future in enumerate(as_completed(futures), start=1):
             clip, result = futures[future], future.result()
             if result["status"] == "ok":

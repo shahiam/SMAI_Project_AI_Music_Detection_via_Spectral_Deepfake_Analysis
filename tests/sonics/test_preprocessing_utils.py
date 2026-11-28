@@ -4,12 +4,16 @@ import pandas as pd
 
 from music_detection.sonics.preprocessing.download_youtube import section_for
 from music_detection.sonics.preprocessing.prepare_clips import (
+    apply_genre_tags,
+    assign_splits,
     balance_groups,
     clip_region,
     parse_volumedetect,
-    segment_starts,
+    clip_starts,
+    song_groups,
 )
-from music_detection.sonics.preprocessing.utils import allocate, coarse_genre, normalise_split
+from music_detection.sonics.preprocessing.tag_genres import AUDIOSET_GENRES, summarise_genres
+from music_detection.sonics.preprocessing.utils import COARSE_GENRES, allocate, coarse_genre, normalise_split
 
 
 def test_normalise_split_maps_sonics_names():
@@ -24,11 +28,19 @@ def test_allocate_is_proportional_and_exact():
     assert capped["a"] == 2 and sum(capped.values()) == 10
 
 
-def test_segment_starts_stay_inside_the_song():
-    starts = segment_starts(120.0, skip=2.0, k=3, seg=10.0, frac_start=0.1, frac_end=0.9)
-    assert len(starts) == 3
-    assert starts[0] >= 12.0 - 1e-6 and starts[-1] + 10.0 <= 108.0 + 1e-6
-    assert segment_starts(4.0, 0.0, 3, 10.0, 0.1, 0.9) == [0.0]
+def test_clip_starts_never_overlap_and_skip_short_songs():
+    def no_overlap(starts):
+        return all(b - a >= 10.0 - 1e-6 for a, b in zip(starts, starts[1:]))
+
+    long_song = clip_starts(180.0, 2.0, (45.0, 85.0), 3, 10.0, 0.1, 0.9)       # buffered, from the region
+    assert long_song == [49.0, 60.0, 71.0] and no_overlap(long_song)
+    human_section = clip_starts(40.0, 0.0, (0.0, 40.0), 3, 10.0, 0.1, 0.9)
+    assert human_section == [4.0, 15.0, 26.0]
+    udio_32 = clip_starts(32.0, 1.0, (0.0, 32.0), 3, 10.0, 0.1, 0.9)            # back-to-back, after skip
+    assert udio_32 == [1.5, 11.5, 21.5] and no_overlap(udio_32) and udio_32[-1] + 10.0 <= 32.0
+    tight = clip_starts(30.5, 3.0, (0.0, 30.5), 3, 10.0, 0.1, 0.9)              # skip ignored when it won't fit
+    assert tight == [0.25, 10.25, 20.25]
+    assert clip_starts(25.0, 0.0, (0.0, 25.0), 3, 10.0, 0.1, 0.9) == []         # too short: skipped
 
 
 def test_section_for_clamps_to_the_song():
@@ -41,6 +53,7 @@ def test_coarse_genre_maps_prompt_styles_and_lyrics_site_tags():
         "Hip Hop": "hiphop", "trap": "hiphop", "rb": "rnb_soul", "R&B": "rnb_soul",
         "heavy metal": "metal", "indie rock": "rock", "synthwave": "electronic", "k-pop": "pop",
         "country": "country_folk", "classical": "classical", "misc": "other",
+        "Rhythm and blues": "rnb_soul",
     }
     for raw, expected in cases.items():
         assert coarse_genre(raw) == expected, raw
@@ -70,3 +83,48 @@ def test_balance_groups_equalises_every_split_and_genre():
     kept_real, kept_fake = balance_groups(reals, fakes, ["split", "genre"], seed=0)
     assert kept_real["genre"].value_counts().to_dict() == {"pop": 2, "rock": 1}
     assert kept_fake["genre"].value_counts().to_dict() == {"pop": 2, "rock": 1}
+
+
+def test_audioset_buckets_use_the_same_names_as_metadata_buckets():
+    assert set(AUDIOSET_GENRES.values()) <= {name for name, _ in COARSE_GENRES} | {"other"}
+
+
+def test_summarise_genres_picks_the_strongest_bucket():
+    result = summarise_genres({"Hip hop music": 0.6, "Pop music": 0.3, "Rock music": 0.1, "Funk": 0.2})
+    assert result["genre"] == "hiphop" and result["top_label"] == "Hip hop music"
+    assert result["second_genre"] == "pop"
+    assert summarise_genres({"Pop music": 0.01, "Jazz": 0.02})["genre"] == "uncertain"
+
+
+def test_apply_genre_tags_overrides_metadata(tmp_path):
+    tags = tmp_path / "genre_tags.csv"
+    pd.DataFrame({"key": ["real_abc", "fake_x"], "genre": ["rock", "pop"], "top_label": ["Rock music", "Pop music"]}).to_csv(tags, index=False)
+    frame = pd.DataFrame({"key": ["real_abc", "real_zzz"], "genre": ["unknown", "unknown"], "genre_raw": ["", ""]})
+    assert apply_genre_tags(frame, tags, frame["key"])
+    assert list(frame["genre"]) == ["rock", "unknown"]
+    assert not apply_genre_tags(frame, tmp_path / "missing.csv", frame["key"])
+
+
+def test_song_groups_keep_prompts_and_artists_together():
+    frame = pd.DataFrame({
+        "label_int": [1, 1, 0, 0],
+        "key": ["fake_fake_7_suno_0", "fake_fake_7_suno_1", "real_a", "real_b"],
+        "stem": ["fake_7_suno_0", "fake_7_suno_1", None, None],
+        "artist": [None, None, "Adele", "adele "],
+    })
+    groups = song_groups(frame)
+    assert groups[0] == groups[1] == "prompt:7"
+    assert groups[2] == groups[3] == "artist:adele"
+
+
+def test_assign_splits_is_proportional_per_stratum_and_keeps_groups_together():
+    rows = []
+    for genre in ("pop", "rock"):
+        for i in range(100):
+            rows.append({"label_int": 1, "genre": genre, "generator": "suno", "group": f"{genre}{i // 2}"})
+    songs = pd.DataFrame(rows)
+    split = assign_splits(songs, {"train": 0.8, "val": 0.1, "test": 0.1}, seed=0)
+    for genre in ("pop", "rock"):
+        counts = split[songs["genre"] == genre].value_counts().to_dict()
+        assert counts == {"train": 80, "val": 10, "test": 10}, counts
+    assert (songs.assign(split=split).groupby("group")["split"].nunique() == 1).all()

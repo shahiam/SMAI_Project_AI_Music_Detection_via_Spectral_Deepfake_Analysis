@@ -11,11 +11,11 @@ It reads only the CSVs and the file names on disk (no audio decoding). Tables go
 from __future__ import annotations
 
 import argparse
-import re
 from pathlib import Path
 
 import pandas as pd
 
+from .prepare_clips import TAGS_FILE, apply_genre_tags
 from .utils import AUDIO_EXTS, coarse_genre, genre_column, normalise_split
 
 KEY_COLUMNS = ("genre", "tag", "style", "no_vocal", "year", "artist", "title", "duration", "bit_rate",
@@ -68,6 +68,10 @@ def main() -> None:
     fakes = fakes_all[fakes_all["stem"].isin(stems_on_disk(args.root / "fake_songs"))].copy()
     reals = reals_all[reals_all["youtube_id"].isin(stems_on_disk(args.root / "real_songs"))].copy()
     fakes["class"], reals["class"] = "ai", "human"
+    fakes["prompt_genre"] = fakes["genre"]
+    tags_path = args.root / TAGS_FILE
+    tagged = apply_genre_tags(fakes, tags_path, "fake_" + fakes["stem"]) and apply_genre_tags(
+        reals, tags_path, "real_" + reals["youtube_id"])
     both = pd.concat([fakes, reals], ignore_index=True)
 
     section("Metadata columns (non-empty % in the full CSVs)")
@@ -75,7 +79,9 @@ def main() -> None:
         present = {c: f"{100 * frame[c].notna().mean():.0f}%" for c in KEY_COLUMNS if c in frame.columns}
         print(f"{label}: {len(frame)} rows; {present}")
     print(f"Genre column used: AI -> {fake_genre_col}, human -> {real_genre_col}")
-    if real_genre_col is None or fake_genre_col is None:
+    if tagged:
+        print(f"Genres below come from the audio tagger ({tags_path}), for both classes.")
+    elif real_genre_col is None or fake_genre_col is None:
         print("WARNING: one class has no usable genre labels, so equal-per-genre balancing is impossible "
               "from metadata alone (send me this output).")
 
@@ -101,6 +107,14 @@ def main() -> None:
     unmapped = both.loc[both["genre"] == "other", "genre_raw"].value_counts()
     if len(unmapped):
         print(f"Labels mapped to 'other' (tell me if any deserve a bucket): {unmapped.head(15).to_dict()}")
+
+    if tagged and len(fakes):
+        section("Audio tagger vs AI prompt genre (sanity check of the tagger)")
+        comparable = fakes[~fakes["prompt_genre"].isin(["unknown", "other"]) & ~fakes["genre"].isin(["unknown", "uncertain"])]
+        if len(comparable):
+            agree = (comparable["prompt_genre"] == comparable["genre"]).mean()
+            print(f"agreement on {len(comparable)} AI songs: {100 * agree:.1f}% (rows = prompt, columns = audio tag)")
+            print(pd.crosstab(comparable["prompt_genre"], comparable["genre"]))
 
     section("AI songs: coarse genre x generator, and SONICS label")
     if len(fakes):

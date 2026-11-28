@@ -31,7 +31,9 @@ SONICS_ROOT ?= $(if $(HOME),$(HOME),$(USERPROFILE))/Datasets/SONICS
 SONICS_MANIFEST ?= data/sonics_manifest.csv
 SONICS_GB ?= 15
 SONICS_JOBS ?= 8
-SONICS_CLIP_RATE ?= 32000
+SONICS_CLIP_RATE ?= 16000
+# --balance: equal AI/human per split x genre; --resplit: our own genre/generator-stratified 80/10/10 split
+SONICS_CLIP_FLAGS ?= --balance --resplit
 # YouTube download settings. Set in local.mk, e.g.:
 #   SONICS_BROWSER := chrome                       (browser where you are logged in to YouTube)
 #   YTDLP_PY := $(HOME)/ytdlp_env/bin/python       (Python >= 3.11 env with yt-dlp + pandas)
@@ -41,10 +43,12 @@ SONICS_YT_SLEEP ?= 15
 SONICS_YT_PAUSE ?= 20
 SONICS_YT_MAX_PAUSES ?= 8
 SONICS_YT_SLEEP_REQUESTS ?= 1.5
+# Extra downloader flags, e.g. SONICS_YT_EXTRA=--retry-failed
+SONICS_YT_EXTRA ?=
 YTDLP_PY ?= $(PY)
 SONICS_PREP := $(PY) -m music_detection.sonics.preprocessing
 
-.PHONY: help venv install test demo classical modern extract-m6 m6-manifest m6-classical m6-modern m6-train m6-bl-classical m6-bl-modern m6-bl-ensemble m6-bl sr-baseline sonics-plan sonics-fakes sonics-reals sonics-status sonics-audit sonics-profile sonics-clips sonics-profile-clips sonics-sr-baseline sonics-classical sonics-modern sonics-ensemble sonics-train train dashboard all clean
+.PHONY: help venv install test demo classical modern extract-m6 m6-manifest m6-classical m6-modern m6-train m6-bl-classical m6-bl-modern m6-bl-ensemble m6-bl sr-baseline sonics-plan sonics-fakes sonics-reals sonics-status sonics-genres sonics-audit sonics-profile sonics-clips sonics-profile-clips sonics-sr-baseline sonics-classical sonics-modern sonics-ensemble sonics-train train dashboard all clean
 
 help:
 	@echo "Sarcospectus project commands:"
@@ -64,6 +68,7 @@ help:
 	@echo "  make sonics-fakes    Download the selected AI songs (Hugging Face zip parts)"
 	@echo "  make sonics-reals    Download the matching human songs from YouTube (SONICS_YT_JOBS, SONICS_BROWSER)"
 	@echo "  make sonics-status   Progress against the plan"
+	@echo "  make sonics-genres   Tag every song's genre with one audio classifier (both classes, resumable)"
 	@echo "  make sonics-audit    Genre mix + shortcut risks (vocals, era, artists, duplicates) per class"
 	@echo "  make sonics-profile  Sample rate / codec / bitrate / bandwidth per class (raw songs)"
 	@echo "  make sonics-clips    Build identical-format clips + data/sonics_manifest.csv"
@@ -141,10 +146,14 @@ sonics-fakes:
 # PYTHONPATH lets a separate yt-dlp environment (YTDLP_PY) import this package without torch etc.
 sonics-reals: export PYTHONPATH := $(CURDIR)/src
 sonics-reals:
-	$(YTDLP_PY) -m music_detection.sonics.preprocessing.fetch reals --root "$(SONICS_ROOT)" --jobs $(SONICS_YT_JOBS) --sleep $(SONICS_YT_SLEEP) --pause-minutes $(SONICS_YT_PAUSE) --max-pauses $(SONICS_YT_MAX_PAUSES) --sleep-requests $(SONICS_YT_SLEEP_REQUESTS) $(if $(SONICS_BROWSER),--cookies-from-browser $(SONICS_BROWSER),)
+	$(YTDLP_PY) -m music_detection.sonics.preprocessing.fetch reals --root "$(SONICS_ROOT)" --jobs $(SONICS_YT_JOBS) --sleep $(SONICS_YT_SLEEP) --pause-minutes $(SONICS_YT_PAUSE) --max-pauses $(SONICS_YT_MAX_PAUSES) --sleep-requests $(SONICS_YT_SLEEP_REQUESTS) $(if $(SONICS_BROWSER),--cookies-from-browser $(SONICS_BROWSER),) $(SONICS_YT_EXTRA)
 
 sonics-status:
 	$(SONICS_PREP).fetch status --root "$(SONICS_ROOT)"
+
+SONICS_TAG_DEVICE ?= auto
+sonics-genres:
+	$(SONICS_PREP).tag_genres --root "$(SONICS_ROOT)" --device $(SONICS_TAG_DEVICE)
 
 sonics-audit:
 	$(SONICS_PREP).audit --root "$(SONICS_ROOT)" --out data/sonics_audit
@@ -153,7 +162,7 @@ sonics-profile:
 	$(SONICS_PREP).profile_audio --dir fake="$(SONICS_ROOT)/fake_songs" --dir real="$(SONICS_ROOT)/real_songs" --csv data/sonics_profile_raw.csv
 
 sonics-clips:
-	$(SONICS_PREP).prepare_clips --sonics-root "$(SONICS_ROOT)" --real-dir "$(SONICS_ROOT)/real_songs" --out-dir "$(SONICS_ROOT)/clips" --manifest "$(SONICS_MANIFEST)" --balance --workers $(SONICS_JOBS) --sample-rate $(SONICS_CLIP_RATE)
+	$(SONICS_PREP).prepare_clips --sonics-root "$(SONICS_ROOT)" --real-dir "$(SONICS_ROOT)/real_songs" --out-dir "$(SONICS_ROOT)/clips" --manifest "$(SONICS_MANIFEST)" $(SONICS_CLIP_FLAGS) --workers $(SONICS_JOBS) --sample-rate $(SONICS_CLIP_RATE)
 
 sonics-profile-clips:
 	$(SONICS_PREP).profile_audio --dir fake="$(SONICS_ROOT)/clips/fake" --dir real="$(SONICS_ROOT)/clips/real" --csv data/sonics_profile_clips.csv

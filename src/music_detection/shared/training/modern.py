@@ -262,6 +262,12 @@ def run(
         start_epoch = int(checkpoint["epoch"]) + 1
         best_score = float(checkpoint.get("selection_score", -1.0))
         history = list(checkpoint.get("history", []))
+        # The last epoch is not necessarily the best one: compare against the saved best checkpoint,
+        # otherwise a later, worse epoch could overwrite checkpoint_best.pt after resuming.
+        best_path = output / "checkpoint_best.pt"
+        if best_path.is_file():
+            best_saved = torch.load(best_path, map_location=device)
+            best_score = max(best_score, float(best_saved.get("selection_score", -1.0)))
 
     for epoch in range(start_epoch, epochs):
         started = time.perf_counter()

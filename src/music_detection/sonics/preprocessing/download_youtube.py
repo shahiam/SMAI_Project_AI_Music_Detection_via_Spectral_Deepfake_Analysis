@@ -42,7 +42,7 @@ import shutil
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -180,14 +180,20 @@ def download_one(youtube_id: str, out_dir: Path, args: argparse.Namespace, secti
     return "ok", "", path
 
 
-BOT_MARKERS = ("confirm you", "not a bot", "429", "too many requests", "rate-limit", "rate limit")
+# Messages that mean "YouTube is limiting this IP/account", not "this video is gone": retry later.
+BOT_MARKERS = ("not a bot", "confirm you're not", "confirm you’re not", "429", "too many requests",
+               "rate-limit", "rate limit", "try again later", "content isn't available",
+               "content isn’t available", "content is not available")
+# Video-specific problems that look similar but will never succeed: count as failed.
+VIDEO_MARKERS = ("confirm your age", "age-restricted", "age restricted", "private video", "has been removed",
+                 "account associated with this video has been terminated", "copyright")
 
 
 class Progress:
     """Thread-safe bookkeeping for parallel downloads with per-split targets."""
 
     def __init__(self, quotas: dict[str, int], already: dict[str, int], log_path: Path, pause_minutes: float,
-                 max_pauses: int = 3):
+                 max_pauses: int = 3, max_consecutive_failures: int = 40):
         self.quotas = quotas
         self.ok = dict(already)
         self.inflight = {split: 0 for split in quotas}
@@ -201,6 +207,9 @@ class Progress:
         self.pauses = 0
         self.max_pauses = max_pauses
         self.stop = False
+        self.max_consecutive_failures = max_consecutive_failures
+        self.consecutive_failures = 0
+        self.recent_errors: deque[str] = deque(maxlen=max(10, max_consecutive_failures))
 
     def set_candidates(self, rows: list) -> None:
         self.queues = {split: deque() for split in self.quotas}
@@ -226,11 +235,13 @@ class Progress:
         with self.lock:
             self.inflight[split] -= 1
             self.attempted += 1
+            lowered = message.lower()
             if status == "ok":
                 self.ok[split] = self.ok.get(split, 0) + 1
                 self.bot_hits = 0
                 self.pauses = 0
-            elif any(marker in message.lower() for marker in BOT_MARKERS):
+                self.consecutive_failures = 0
+            elif not any(m in lowered for m in VIDEO_MARKERS) and any(m in lowered for m in BOT_MARKERS):
                 # Not the song's fault: put it back and slow down instead of burning candidates.
                 log_row["status"] = "blocked"
                 if row is not None:
@@ -249,6 +260,18 @@ class Progress:
                               f"{self.pause_seconds / 60:.0f} min ({self.pauses}/{self.max_pauses}).", flush=True)
             else:
                 self.failed += 1
+                self.consecutive_failures += 1
+                self.recent_errors.append(message[:140])
+                if self.max_consecutive_failures and self.consecutive_failures >= self.max_consecutive_failures \
+                        and not self.stop:
+                    # Every recent attempt failed: something systematic (setup, cookies, IP), not bad videos.
+                    self.stop = True
+                    common = Counter(self.recent_errors).most_common(3)
+                    print(f"Stopping: the last {self.consecutive_failures} downloads all failed, so this is a setup "
+                          f"problem rather than missing videos. Most common errors:", flush=True)
+                    for text, count in common:
+                        print(f"  {count}x {text}", flush=True)
+                    print("Fix it, then re-run with --retry-failed so these songs are tried again.", flush=True)
             append_log(self.log_path, log_row)
 
     def wait_if_paused(self) -> None:
@@ -301,6 +324,8 @@ def main() -> None:
     parser.add_argument("--cookies", type=Path, help="Netscape-format cookies.txt exported from a logged-in browser")
     parser.add_argument("--rate-limit", help="Max download speed per job, e.g. 2M")
     parser.add_argument("--retry-failed", action="store_true", help="Retry songs logged as failed")
+    parser.add_argument("--max-consecutive-failures", type=int, default=40,
+                        help="Stop when this many downloads in a row fail (systematic problem); 0 = never")
     parser.add_argument("--dry-run", action="store_true", help="Print the plan without downloading")
     args = parser.parse_args()
 
@@ -342,7 +367,7 @@ def main() -> None:
             todo.append(row)
     print("Already downloaded per split:", already)
 
-    progress = Progress(quotas, already, log_path, args.pause_minutes, args.max_pauses)
+    progress = Progress(quotas, already, log_path, args.pause_minutes, args.max_pauses, args.max_consecutive_failures)
     started = time.perf_counter()
 
     progress.set_candidates(todo)

@@ -11,6 +11,7 @@ separately (`runs/sonics_*`).
 | `download_youtube` | yt-dlp downloader used by `fetch reals` (parallel jobs, per-split targets, replaces failed videos, backs off when rate-limited, resumable). |
 | `profile_audio` | Codec, sample rate, channels, bitrate, duration and measured bandwidth per class. |
 | `prepare_clips` | K clips per song, identical encoding for both classes (codec parity + same bandwidth), SONICS split kept; `--balance` = equal songs and clips per split, AI side keeps generator x label proportions. |
+| `tag_genres` | Genre for every song (AI and human) from one pretrained audio tagger (AST/AudioSet), mapped to the same coarse buckets; writes `<root>/genre_tags.csv`, used automatically by `audit` and `prepare_clips`. Needed because `real_songs.csv` has no genre field. |
 | `audit` | Genre mix per class (raw + coarse buckets), equal-per-genre feasibility, vocals, era, artists, duplicates, prompt reuse, bitrates. CSV/filenames only, no decoding. |
 | `utils` | Shared helpers (split names, stratified allocation, coarse genre buckets). |
 
@@ -24,8 +25,9 @@ make sonics-plan                 # SONICS_GB=15 per class by default
 make sonics-fakes                # terminal 1
 make sonics-reals                # terminal 2, at the same time (SONICS_JOBS=8)
 make sonics-status
+make sonics-genres               # audio genre tags for both classes (resumable)
 make sonics-audit                # genre mix and shortcut risks; run before building clips
-make sonics-profile              # decide SONICS_CLIP_RATE (2 x lowest bandwidth; default 32000)
+make sonics-profile              # AI = 16 kHz mono MP3 ~37 kbps; clips default to 16 kHz FLAC, human clips get the same MP3 step first
 make sonics-clips                # -> data/sonics_manifest.csv
 make sonics-profile-clips        # both classes must now look identical
 make sonics-sr-baseline          # should be near chance on the clips

@@ -15,7 +15,7 @@ COARSE_GENRES: tuple[tuple[str, re.Pattern], ...] = tuple(
     (name, re.compile(pattern))
     for name, pattern in (
         ("hiphop", r"hip[\s-]?hop|\brap\b|\btrap\b|\bdrill\b|\bgrime\b|boom[\s-]?bap"),
-        ("rnb_soul", r"r\s?&\s?b|\brnb\b|\br'?n'?b\b|\brb\b|\bsoul|\bfunk|motown|gospel"),
+        ("rnb_soul", r"r\s?&\s?b|\brnb\b|\br'?n'?b\b|\brb\b|rhythm\s+(and|&|n)\s+blues|\bsoul|\bfunk|motown|gospel"),
         ("metal", r"metal|djent|thrash|grindcore"),
         ("rock", r"rock|punk|grunge|\bemo\b|shoegaze|alternative"),
         ("country_folk", r"country|folk|bluegrass|americana|acoustic|singer[\s-]?songwriter"),

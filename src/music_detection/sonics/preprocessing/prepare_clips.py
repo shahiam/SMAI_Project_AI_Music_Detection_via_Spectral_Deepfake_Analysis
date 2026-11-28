@@ -314,15 +314,15 @@ def _input_args(source: Path, start: float, args: argparse.Namespace) -> list[st
     return ["-ss", f"{start:.2f}", "-t", f"{args.segment_seconds:.2f}", "-i", str(source)]
 
 
-def measure_clip(source: Path, start: float, args: argparse.Namespace) -> tuple[float | None, float | None]:
-    """RMS (mean_volume) and peak (max_volume) of the clip as it will be encoded (rate, channels)."""
+def measure_clip(input_args: list[str], args: argparse.Namespace) -> tuple[float | None, float | None]:
+    """RMS (mean_volume) and peak (max_volume) of the given input as it will be encoded (rate, channels)."""
     chain = [f"lowpass=f={args.lowpass}"] if args.lowpass else []
     chain.append(f"aresample={args.sample_rate}")
     if args.channels == 1:
         chain.append("aformat=channel_layouts=mono")
     chain.append("volumedetect")
     command = ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-v", "info",
-               *_input_args(source, start, args), "-af", ",".join(chain), "-f", "null", "-"]
+               *input_args, "-af", ",".join(chain), "-f", "null", "-"]
     result = subprocess.run(command, capture_output=True, text=True)
     return parse_volumedetect(result.stderr)
 
@@ -334,39 +334,40 @@ CODEC_EXT = {"flac": ".flac", "wav": ".wav", "mp3": ".mp3"}
 def encode_clip(source: Path, target: Path, start: float, args: argparse.Namespace, match_ai_codec: bool = False) -> dict:
     if target.is_file() and target.stat().st_size > 0:
         return {"status": "ok", "mean_db": None, "gain_db": None}
-    mean_db, max_db = measure_clip(source, start, args)
-    if mean_db is None or max_db is None:
-        return {"status": "failed", "error": "could not measure loudness (unreadable audio?)"}
-    if mean_db < args.min_rms_db:
-        return {"status": "silent", "mean_db": mean_db}
-    gain = 0.0
-    if args.loudness_target is not None:
-        gain = args.loudness_target - mean_db
-        if max_db + gain > args.peak_ceiling:  # never push peaks above the ceiling (no limiter, no clipping)
-            gain = args.peak_ceiling - max_db
-    chain = [f"lowpass=f={args.lowpass}"] if args.lowpass else []
-    if abs(gain) >= 0.01:
-        chain.append(f"volume={gain:.2f}dB")
     input_args = _input_args(source, start, args)
     degraded = None
-    if match_ai_codec:
-        # Same compression the SONICS AI audio went through: 16 kHz mono MP3 at ~37 kbps (ABR).
-        degraded = target.with_name(target.stem + ".aicodec.mp3")
-        step = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *input_args,
-                "-ac", "1", "-ar", str(args.ai_sample_rate),
-                "-c:a", "libmp3lame", "-b:a", f"{args.ai_mp3_bitrate}k", "-abr", "1", str(degraded)]
-        result = subprocess.run(step, capture_output=True, text=True)
-        if result.returncode != 0 or not degraded.is_file():
-            degraded.unlink(missing_ok=True)
-            return {"status": "failed", "error": "codec matching: " + (result.stderr.strip()[:180] or "ffmpeg failed")}
-        input_args = ["-i", str(degraded)]
-    command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *input_args]
-    if chain:
-        command += ["-af", ",".join(chain)]
-    command += ["-ac", str(args.channels), "-ar", str(args.sample_rate)]
-    command += ["-c:a", "libmp3lame", "-b:a", f"{args.bitrate}k"] if args.codec == "mp3" else CODEC_ARGS[args.codec]
-    tmp = target.with_name(target.stem + ".part" + target.suffix)
     try:
+        if match_ai_codec:
+            # Same compression the SONICS AI audio went through: 16 kHz mono MP3 at ~37 kbps (ABR).
+            degraded = target.with_name(target.stem + ".aicodec.mp3")
+            step = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *input_args,
+                    "-af", "aformat=channel_layouts=mono", "-ac", "1", "-ar", str(args.ai_sample_rate),
+                    "-c:a", "libmp3lame", "-b:a", f"{args.ai_mp3_bitrate}k", "-abr", "1", str(degraded)]
+            result = subprocess.run(step, capture_output=True, text=True)
+            if result.returncode != 0 or not degraded.is_file():
+                return {"status": "failed", "error": "codec matching: " + (result.stderr.strip()[:180] or "ffmpeg failed")}
+            input_args = ["-i", str(degraded)]
+        # Measure the audio that will actually be stored (after any MP3 step and mono downmix). Measuring the
+        # stereo source instead left human clips ~2.6 dB too loud, because two stereo-to-mono mixdowns differ.
+        mean_db, max_db = measure_clip(input_args, args)
+        if mean_db is None or max_db is None:
+            return {"status": "failed", "error": "could not measure loudness (unreadable audio?)"}
+        if mean_db < args.min_rms_db:
+            return {"status": "silent", "mean_db": mean_db}
+        gain = 0.0
+        if args.loudness_target is not None:
+            gain = args.loudness_target - mean_db
+            if max_db + gain > args.peak_ceiling:  # never push peaks above the ceiling (no limiter, no clipping)
+                gain = args.peak_ceiling - max_db
+        chain = [f"lowpass=f={args.lowpass}"] if args.lowpass else []
+        if args.channels == 1:
+            chain.append("aformat=channel_layouts=mono")
+        if abs(gain) >= 0.01:
+            chain.append(f"volume={gain:.2f}dB")
+        command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *input_args,
+                   "-af", ",".join(chain), "-ac", str(args.channels), "-ar", str(args.sample_rate)]
+        command += ["-c:a", "libmp3lame", "-b:a", f"{args.bitrate}k"] if args.codec == "mp3" else CODEC_ARGS[args.codec]
+        tmp = target.with_name(target.stem + ".part" + target.suffix)
         result = subprocess.run(command + [str(tmp)], capture_output=True, text=True)
     finally:
         if degraded is not None:

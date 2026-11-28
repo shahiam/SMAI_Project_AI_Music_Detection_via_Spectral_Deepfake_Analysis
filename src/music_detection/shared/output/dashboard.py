@@ -33,6 +33,8 @@ if not st.runtime.exists():
 #   legacy      - original 44.1 kHz M6 models with the hand-set cutoffs (current default)
 #   bandlimited - 16 kHz shortcut-free models; thresholds/ensemble weight tuned on validation
 #                 (better on M6, but misses modern Suno-style covers; kept for later work)
+#   sonics      - 16 kHz models trained on the SONICS clips (Suno/Udio vs YouTube songs);
+#                 thresholds/ensemble weight tuned on validation
 PROFILES = {
     "legacy": {
         "modern": ["runs/m6_modern/resnet18.pt", "runs/modern/resnet18.pt"],
@@ -47,6 +49,13 @@ PROFILES = {
         "modern_threshold": None,  # None = use the threshold stored with the model
         "classical_threshold": None,
         "ensemble": "runs/m6_bl_ensemble/ensemble.json",
+    },
+    "sonics": {
+        "modern": ["runs/sonics_modern/resnet18.pt"],
+        "classical": ["runs/sonics_classical/svm.joblib"],
+        "modern_threshold": None,  # None = use the threshold stored with the model
+        "classical_threshold": None,
+        "ensemble": "runs/sonics_ensemble/ensemble.json",
     },
 }
 ACTIVE_PROFILE = os.environ.get("SARCOSPECTUS_PROFILE", "legacy")

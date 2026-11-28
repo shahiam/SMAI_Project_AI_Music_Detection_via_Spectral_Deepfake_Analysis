@@ -48,7 +48,7 @@ SONICS_YT_EXTRA ?=
 YTDLP_PY ?= $(PY)
 SONICS_PREP := $(PY) -m music_detection.sonics.preprocessing
 
-.PHONY: help venv install test demo classical modern extract-m6 m6-manifest m6-classical m6-modern m6-train m6-bl-classical m6-bl-modern m6-bl-ensemble m6-bl sr-baseline sonics-plan sonics-fakes sonics-reals sonics-status sonics-genres sonics-audit sonics-profile sonics-clips sonics-profile-clips sonics-sr-baseline sonics-classical sonics-modern sonics-ensemble sonics-train train dashboard all clean
+.PHONY: help venv install test demo classical modern extract-m6 m6-manifest m6-classical m6-modern m6-train m6-bl-classical m6-bl-modern m6-bl-ensemble m6-bl sr-baseline sonics-plan sonics-fakes sonics-reals sonics-status sonics-genres sonics-audit sonics-profile sonics-clips sonics-profile-clips sonics-sr-baseline sonics-classical sonics-modern sonics-ensemble sonics-train sonics-leakage sonics-relevel sonics-shortcuts sonics-shortcuts-nolevel sonics-robustness train dashboard dashboard-sonics all clean
 
 help:
 	@echo "Sarcospectus project commands:"
@@ -73,8 +73,13 @@ help:
 	@echo "  make sonics-profile  Sample rate / codec / bitrate / bandwidth per class (raw songs)"
 	@echo "  make sonics-clips    Build identical-format clips + data/sonics_manifest.csv"
 	@echo "  make sonics-train    Classical + modern + validated ensemble on the SONICS manifest"
+	@echo "  make sonics-leakage  Artist / duplicate-song leakage across splits"
+	@echo "  make sonics-relevel  Fix clip loudness in place (human clips were ~2.6 dB too loud)"
+	@echo "  make sonics-shortcuts  Can simple audio statistics separate the classes?"
+	@echo "  make sonics-robustness Re-score test clips under codec/band/loudness changes (MODEL=..., TYPE=...)"
 	@echo "  make train         Run both demo training branches"
 	@echo "  make dashboard     Launch the Streamlit dashboard"
+	@echo "  make dashboard-sonics  Dashboard with the SONICS models (runs/sonics_*)"
 	@echo "  make all           Install, test, and run both demo branches"
 	@echo ""
 	@echo "Virtual environment in use: $(VENV)"
@@ -181,12 +186,34 @@ sonics-ensemble: install
 
 sonics-train: sonics-classical sonics-modern sonics-ensemble
 
+# Diagnostics: is the near-perfect score real or a loophole?
+SONICS_DIAG_MODEL ?= runs/sonics_modern/resnet18.pt
+SONICS_DIAG_TYPE ?= modern
+sonics-leakage:
+	$(SONICS_PREP).leakage_check --manifest "$(SONICS_MANIFEST)" --real-csv "$(SONICS_ROOT)/real_songs.csv"
+
+sonics-relevel:
+	$(SONICS_PREP).relevel_clips --manifest "$(SONICS_MANIFEST)" --workers $(SONICS_JOBS)
+
+sonics-shortcuts:
+	$(PY) -m music_detection.shared.evaluation.shortcut_features --manifest "$(SONICS_MANIFEST)" --out runs/sonics_shortcuts
+
+sonics-shortcuts-nolevel:
+	$(PY) -m music_detection.shared.evaluation.shortcut_features --manifest "$(SONICS_MANIFEST)" --out runs/sonics_shortcuts_nolevel --drop rms_db peak_db silence_ratio clip_ratio
+
+sonics-robustness:
+	$(PY) -m music_detection.shared.evaluation.robustness --manifest "$(SONICS_MANIFEST)" --model "$(SONICS_DIAG_MODEL)" --model-type $(SONICS_DIAG_TYPE) --out "runs/robustness_$(SONICS_DIAG_TYPE)"
+
 extract-m6:
 	tar -xzf "$(M6_ARCHIVE)" -C data
 
 train: classical modern
 
 dashboard: install
+	$(STREAMLIT) run app.py
+
+dashboard-sonics: export SARCOSPECTUS_PROFILE := sonics
+dashboard-sonics: install
 	$(STREAMLIT) run app.py
 
 all: install test train

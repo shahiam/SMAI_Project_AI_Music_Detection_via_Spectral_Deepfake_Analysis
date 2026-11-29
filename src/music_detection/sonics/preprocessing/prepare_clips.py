@@ -311,7 +311,12 @@ def limit_frame(frame: pd.DataFrame, limit: int | None, seed: int) -> pd.DataFra
 
 
 def _input_args(source: Path, start: float, args: argparse.Namespace) -> list[str]:
-    return ["-ss", f"{start:.2f}", "-t", f"{args.segment_seconds:.2f}", "-i", str(source)]
+    # Seek 1 s early and cut on the decoded audio. Seeking straight to the clip start inside an MP3 makes
+    # the decoder output ~60 ms of digital silence (its bit reservoir is missing), so every AI clip started
+    # with silence while human clips (cut from Opus) did not - a perfect shortcut.
+    preroll = min(start, 1.0)
+    return ["-ss", f"{start - preroll:.3f}", "-i", str(source),
+            "-ss", f"{preroll:.3f}", "-t", f"{args.segment_seconds:.2f}"]
 
 
 def measure_clip(input_args: list[str], args: argparse.Namespace) -> tuple[float | None, float | None]:

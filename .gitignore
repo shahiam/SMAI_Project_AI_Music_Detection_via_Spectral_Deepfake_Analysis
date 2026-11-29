@@ -30,3 +30,4 @@ local.mk
 
 # private team explainer (PDF + its HTML source and figures)
 docs/explainer/
+data/sonics_*_report.csv

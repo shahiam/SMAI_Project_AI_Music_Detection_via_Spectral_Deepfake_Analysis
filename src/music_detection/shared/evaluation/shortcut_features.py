@@ -71,7 +71,21 @@ def clip_features(path: str) -> dict | None:
         band = (freqs >= lo) & (freqs < hi)
         feats[f"band_{lo}_{hi}_db"] = float(10 * np.log10(mean_spec[band].sum() / total + eps))
     feats["edge_slope_db"] = feats["band_7500_7800_db"] - feats["band_6000_7000_db"]
-    return {k: float(v) for k, v in feats.items()}
+    # Clip-boundary and format checks: encoder padding, glitches or length differences at the edges.
+    n = y.size
+    loud = np.flatnonzero(np.abs(y) > 1e-4)
+    edge = int(0.05 * sr)
+    feats["n_samples"] = n
+    feats["lead_silence_ms"] = (loud[0] if loud.size else n) / sr * 1000
+    feats["trail_silence_ms"] = (n - 1 - loud[-1] if loud.size else n) / sr * 1000
+    feats["head_rel_db"] = 20 * np.log10((np.sqrt(np.mean(y[:edge] ** 2)) + eps) / rms)
+    feats["tail_rel_db"] = 20 * np.log10((np.sqrt(np.mean(y[-edge:] ** 2)) + eps) / rms)
+    feats["dc_offset"] = float(np.mean(y))
+    feats["exact_zero_ratio"] = float(np.mean(y == 0))
+    out = {k: float(v) for k, v in feats.items()}
+    out["_log_spectrum"] = 10 * np.log10(mean_spec / total)
+    out["_freqs"] = freqs
+    return out
 
 
 def main() -> None:
@@ -92,6 +106,10 @@ def main() -> None:
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         rows = list(pool.map(clip_features, frame["path"]))
     keep = [i for i, r in enumerate(rows) if r is not None]
+    spectra = np.vstack([rows[i].pop("_log_spectrum") for i in keep])
+    freqs = rows[keep[0]].pop("_freqs")
+    for i in keep:
+        rows[i].pop("_freqs", None)
     features = pd.DataFrame([rows[i] for i in keep]).drop(columns=args.drop, errors="ignore")
     if args.drop:
         print(f"Left out: {args.drop}")
@@ -125,7 +143,32 @@ def main() -> None:
     (args.out / "shortcut_summary.json").write_text(json.dumps(
         {"n_clips": int(len(labels)), "combined_cv_auc": combined, "top_single": single.head(10).to_dict("records")},
         indent=2))
-    print(f"Saved to {args.out}/. Rule of thumb: top single AUC > 0.9 or combined > 0.95 = processing shortcut.")
+    # Average spectrum per class: narrow peaks/notches in the difference point at codec/resampler fingerprints.
+    ai_spec, hu_spec = spectra[labels == 1], spectra[labels == 0]
+    diff = ai_spec.mean(axis=0) - hu_spec.mean(axis=0)
+    t_stat = diff / np.sqrt(ai_spec.var(axis=0) / len(ai_spec) + hu_spec.var(axis=0) / len(hu_spec) + 1e-12)
+    pd.DataFrame({"freq_hz": freqs, "ai_mean_db": ai_spec.mean(axis=0), "human_mean_db": hu_spec.mean(axis=0),
+                  "diff_db": diff, "t": t_stat}).to_csv(args.out / "mean_spectrum.csv", index=False)
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, axes = plt.subplots(2, 1, figsize=(10, 6), sharex=True)
+    axes[0].plot(freqs, hu_spec.mean(axis=0), label="human", lw=1)
+    axes[0].plot(freqs, ai_spec.mean(axis=0), label="AI", lw=1)
+    axes[0].set_ylabel("mean level (dB, rel. total)")
+    axes[0].legend()
+    axes[1].plot(freqs, diff, lw=1, color="k")
+    axes[1].axhline(0, color="grey", lw=0.5)
+    axes[1].set_ylabel("AI minus human (dB)")
+    axes[1].set_xlabel("frequency (Hz)")
+    fig.suptitle("Average spectrum per class (smooth = content differences; narrow spikes = processing fingerprints)")
+    fig.tight_layout()
+    fig.savefig(args.out / "mean_spectrum.png", dpi=130)
+    top = np.argsort(-np.abs(t_stat))[:8]
+    print("Largest per-frequency differences (AI minus human):",
+          ", ".join(f"{freqs[i]:.0f} Hz {diff[i]:+.2f} dB" for i in sorted(top)))
+    print(f"Saved to {args.out}/ (see mean_spectrum.png). Rule of thumb: top single AUC > 0.9 or combined > 0.95 "
+          "= processing shortcut.")
 
 
 if __name__ == "__main__":

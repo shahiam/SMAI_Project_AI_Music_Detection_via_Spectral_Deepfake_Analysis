@@ -48,7 +48,7 @@ SONICS_YT_EXTRA ?=
 YTDLP_PY ?= $(PY)
 SONICS_PREP := $(PY) -m music_detection.sonics.preprocessing
 
-.PHONY: help venv install test demo classical modern extract-m6 m6-manifest m6-classical m6-modern m6-train m6-bl-classical m6-bl-modern m6-bl-ensemble m6-bl sr-baseline sonics-plan sonics-fakes sonics-reals sonics-status sonics-genres sonics-audit sonics-profile sonics-clips sonics-profile-clips sonics-sr-baseline sonics-classical sonics-modern sonics-ensemble sonics-train sonics-leakage sonics-relevel sonics-shortcuts sonics-shortcuts-nolevel sonics-robustness train dashboard dashboard-sonics all clean
+.PHONY: help venv install test demo classical modern extract-m6 m6-manifest m6-classical m6-modern m6-train m6-bl-classical m6-bl-modern m6-bl-ensemble m6-bl sr-baseline sonics-plan sonics-fakes sonics-reals sonics-status sonics-genres sonics-audit sonics-profile sonics-clips sonics-profile-clips sonics-sr-baseline sonics-classical sonics-modern sonics-ensemble sonics-train sonics-leakage sonics-relevel sonics-trim sonics-shortcuts sonics-shortcuts-nolevel sonics-robustness sonics-breakdown sonics-crossdataset train dashboard dashboard-sonics all clean
 
 help:
 	@echo "Sarcospectus project commands:"
@@ -75,8 +75,11 @@ help:
 	@echo "  make sonics-train    Classical + modern + validated ensemble on the SONICS manifest"
 	@echo "  make sonics-leakage  Artist / duplicate-song leakage across splits"
 	@echo "  make sonics-relevel  Fix clip loudness in place (human clips were ~2.6 dB too loud)"
+	@echo "  make sonics-trim     Remove clip-edge silence + 7.2 kHz encoder bump, re-level (in place)"
 	@echo "  make sonics-shortcuts  Can simple audio statistics separate the classes?"
 	@echo "  make sonics-robustness Re-score test clips under codec/band/loudness changes (MODEL=..., TYPE=...)"
+	@echo "  make sonics-breakdown  Test accuracy per genre / generator / era (SONICS_DIAG_RUN=runs/sonics_modern)"
+	@echo "  make sonics-crossdataset  SONICS model on M6 test clips and M6 band-limited model on SONICS"
 	@echo "  make train         Run both demo training branches"
 	@echo "  make dashboard     Launch the Streamlit dashboard"
 	@echo "  make dashboard-sonics  Dashboard with the SONICS models (runs/sonics_*)"
@@ -195,11 +198,22 @@ sonics-leakage:
 sonics-relevel:
 	$(SONICS_PREP).relevel_clips --manifest "$(SONICS_MANIFEST)" --workers $(SONICS_JOBS)
 
+sonics-trim:
+	$(SONICS_PREP).trim_clips --manifest "$(SONICS_MANIFEST)" --workers $(SONICS_JOBS)
+
 sonics-shortcuts:
 	$(PY) -m music_detection.shared.evaluation.shortcut_features --manifest "$(SONICS_MANIFEST)" --out runs/sonics_shortcuts
 
 sonics-shortcuts-nolevel:
 	$(PY) -m music_detection.shared.evaluation.shortcut_features --manifest "$(SONICS_MANIFEST)" --out runs/sonics_shortcuts_nolevel --drop rms_db peak_db silence_ratio clip_ratio
+
+SONICS_DIAG_RUN ?= runs/sonics_modern
+sonics-breakdown:
+	$(PY) -m music_detection.shared.evaluation.breakdown --run "$(SONICS_DIAG_RUN)" --manifest "$(SONICS_MANIFEST)"
+
+sonics-crossdataset:
+	$(PY) -m music_detection.shared.evaluation.robustness --manifest "$(M6_MANIFEST)" --model runs/sonics_modern/resnet18.pt --model-type modern --conditions original --per-class 1000 --out runs/cross_sonics_model_on_m6
+	$(PY) -m music_detection.shared.evaluation.robustness --manifest "$(SONICS_MANIFEST)" --model runs/m6_bl_modern/resnet18.pt --model-type modern --conditions original --per-class 1000 --out runs/cross_m6_model_on_sonics
 
 sonics-robustness:
 	$(PY) -m music_detection.shared.evaluation.robustness --manifest "$(SONICS_MANIFEST)" --model "$(SONICS_DIAG_MODEL)" --model-type $(SONICS_DIAG_TYPE) --out "runs/robustness_$(SONICS_DIAG_TYPE)"

@@ -11,6 +11,16 @@ collapses under changes that should not matter musically. Conditions (all output
   both_opus_32k           both classes through Opus 32 kbps
   both_lowpass_6k/_4k     both classes band-limited further (steep resampling filter)
   both_minus_10db         both classes 10 dB quieter (loudness reliance; matters mostly for the SVM)
+  human_double_mp3        ONLY human clips get one more identical MP3 pass. If humans start being called AI,
+                          the model keys on "how much compression", not on AI music.
+  both_trim_edges         first and last 0.5 s removed from every clip (clip-boundary / encoder-padding cues)
+  both_highpass_2k        everything below 2 kHz removed (is it all in the high band?)
+  both_pitch_up_1st       pitch raised by one semitone, same length (musically harmless)
+  both_noise_35db         faint white noise added (~35 dB below the music)
+  both_reversed           audio played backwards: keeps spectral texture, destroys musical structure
+                          (high accuracy here = the model uses texture/artefacts, not musical content)
+
+Cross-dataset: point --manifest at another dataset's manifest with --conditions original.
 
     python -m music_detection.shared.evaluation.robustness --manifest data/sonics_manifest.csv \
         --model runs/sonics_modern/resnet18.pt --model-type modern --out runs/sonics_modern/robustness
@@ -38,6 +48,12 @@ CONDITIONS = {
     "both_lowpass_6k": ("both", "band_12000"),
     "both_lowpass_4k": ("both", "band_8000"),
     "both_minus_10db": ("both", "gain_-10"),
+    "human_double_mp3": ("human", "mp3_abr"),
+    "both_trim_edges": ("both", "trim"),
+    "both_highpass_2k": ("both", "highpass_2000"),
+    "both_pitch_up_1st": ("both", "pitch_1.059463"),
+    "both_noise_35db": ("both", "noise_0.003"),
+    "both_reversed": ("both", "reverse"),
 }
 
 
@@ -68,6 +84,20 @@ def transform(src: Path, dst: Path, chain: str, sample_rate: int, human_bitrate:
         return _ffmpeg("-i", str(src), "-af", f"aresample={rate},aresample={sample_rate}", *out)
     if chain.startswith("gain_"):
         return _ffmpeg("-i", str(src), "-af", f"volume={chain.split('_')[1]}dB", *out)
+    if chain == "trim":
+        return _ffmpeg("-ss", "0.5", "-t", "9.0", "-i", str(src), *out)
+    if chain.startswith("highpass_"):
+        f = chain.split("_")[1]
+        return _ffmpeg("-i", str(src), "-af", f"highpass=f={f},highpass=f={f}", *out)
+    if chain.startswith("pitch_"):
+        factor = float(chain.split("_")[1])
+        return _ffmpeg("-i", str(src), "-af",
+                       f"asetrate={int(round(sample_rate * factor))},aresample={sample_rate},atempo={1 / factor:.6f}", *out)
+    if chain.startswith("noise_"):
+        amp = chain.split("_")[1]
+        return _ffmpeg("-i", str(src), "-af", f"aeval=val(0)+{amp}*(random(0)*2-1):c=same", *out)
+    if chain == "reverse":
+        return _ffmpeg("-i", str(src), "-af", "areverse", *out)
     raise ValueError(chain)
 
 
@@ -126,7 +156,7 @@ def main() -> None:
             which, chain = spec
             jobs = []
             for i, (path, label) in enumerate(zip(frame["path"], labels)):
-                if which == "both" or (which == "ai" and label == 1):
+                if which == "both" or (which == "ai" and label == 1) or (which == "human" and label == 0):
                     dst = clip_dir / name / f"{i:05d}_{Path(path).stem}.flac"
                     paths[i] = str(dst)
                     jobs.append((Path(path), dst))
@@ -138,7 +168,9 @@ def main() -> None:
         probs, threshold = score(paths, args.model, args.model_type)
         results[name] = summarise(labels, probs, threshold)
         per_clip[name] = probs
-        print(f"{name:24s} {results[name]}", flush=True)
+        delta = "" if name == "original" or "original" not in results else \
+            f"  (AUC change {results[name]['auc'] - results['original']['auc']:+.4f})"
+        print(f"{name:24s} {results[name]}{delta}", flush=True)
 
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "robustness.json").write_text(json.dumps(

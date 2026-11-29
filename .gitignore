@@ -16,6 +16,7 @@ data/m6_small.csv
 data/sonics_manifest.csv
 data/sonics_profile_*.csv
 data/sonics_audit/
+sonics_clips.tar
 
 # run + GUI host
 
@@ -27,6 +28,7 @@ runs/m6_*/
 
 local.mk
 .DS_Store
+._*
 
 # private team explainer (PDF + its HTML source and figures)
 docs/explainer/

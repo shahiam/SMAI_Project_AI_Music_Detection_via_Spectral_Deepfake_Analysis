@@ -128,3 +128,12 @@ def test_assign_splits_is_proportional_per_stratum_and_keeps_groups_together():
         counts = split[songs["genre"] == genre].value_counts().to_dict()
         assert counts == {"train": 80, "val": 10, "test": 10}, counts
     assert (songs.assign(split=split).groupby("group")["split"].nunique() == 1).all()
+
+
+def test_relocate_manifest_rewrites_mac_paths_and_relative_paths(tmp_path):
+    from music_detection.sonics.preprocessing.relocate_manifest import relocate
+
+    paths = pd.Series(["/Users/x/Datasets/SONICS/clips/real/a.flac", "fake/b.flac"])
+    out = relocate(paths, tmp_path / "clips")
+    prefix = (tmp_path / "clips").resolve().as_posix()
+    assert list(out) == [f"{prefix}/real/a.flac", f"{prefix}/fake/b.flac"]

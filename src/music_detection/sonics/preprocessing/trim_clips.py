@@ -10,7 +10,8 @@ Why (found by shortcut_features):
 
 What it does to EVERY clip (both classes, identically):
   1. a steep linear-phase low-pass (default 6.9 kHz; both classes have almost nothing above 7.2 kHz anyway),
-  2. trims 0.25 s from each end (10 s -> 9.5 s), which removes the silent gap and filter edge effects,
+  2. trims 0.4 s from each end (10 s -> 9.2 s), which removes the silent gap and filter edge effects
+     (0.25 s was not enough: 3 clips start with up to 319 ms of silence),
   3. re-levels to -20 dBFS RMS (peak ceiling -1 dBFS) and rewrites the FLAC as 16-bit.
 
 Safe to re-run: clips that already have the trimmed length are skipped. Works on Windows and macOS.
@@ -84,7 +85,7 @@ def _work(item: tuple[str, dict]) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Trim clip edges, low-pass and re-level SONICS clips in place.")
     parser.add_argument("--manifest", default="data/sonics_manifest.csv")
-    parser.add_argument("--trim", type=float, default=0.25, help="seconds removed from EACH end")
+    parser.add_argument("--trim", type=float, default=0.40, help="seconds removed from EACH end")
     parser.add_argument("--clip-seconds", type=float, default=10.0, help="length of untrimmed clips")
     parser.add_argument("--lowpass", type=float, default=6900.0, help="Hz; 0 disables the low-pass")
     parser.add_argument("--target", type=float, default=-20.0, help="RMS level in dBFS")

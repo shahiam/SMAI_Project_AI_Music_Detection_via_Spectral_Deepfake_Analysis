@@ -33,3 +33,8 @@ local.mk
 # private team explainer (PDF + its HTML source and figures)
 docs/explainer/
 data/sonics_*_report.csv
+
+# Result bundles shared with the team (contain models; not for git)
+results_for_soham*/
+results_for_soham*.zip
+send_to_soham.zip

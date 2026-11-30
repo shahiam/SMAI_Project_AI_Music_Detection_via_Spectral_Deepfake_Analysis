@@ -131,6 +131,7 @@ src/music_detection/
   shared/                       used by the M6 and SONICS pipelines
     data/        manifest.py    manifest contract + validation (path, label, track_id, split)
                  audio.py       mono/resampled loading, segment reads, durations
+                 canonical.py   canonical SONICS format for any input file (evaluation/dashboard)
     features/    spectral.py    log-Mel, MFCC + centroid, windowing, band-limited sample rate
                  augmentations.py  volume, noise, MP3, pitch, stretch, SpecAugment
     training/    classical.py   SVM (+ Random Forest) on 42 MFCC/centroid features
@@ -141,6 +142,8 @@ src/music_detection/
     evaluation/  metrics.py     metrics.json + confusion matrix
                  track_level.py window index, per-clip aggregation, per-generator breakdown
                  shortcut_checks.py  sample-rate-only baseline (sr-baseline command)
+                 shortcut_features.py, feature_importance.py, robustness.py, stress_test.py, breakdown.py
+                                SONICS shortcut battery, SVM importance, robustness + HTML report
     output/      predict.py     full-track prediction (predict command, dashboard)
                  gradcam.py     Grad-CAM heatmaps
                  dashboard.py   Streamlit dashboard (launched via app.py)
@@ -148,7 +151,9 @@ src/music_detection/
                  build_manifest.py  M6 manifest (build-m6-manifest command)
                  demo_data.py       synthetic smoke-test data (make-demo-data command)
   sonics/                       SONICS pipeline, see src/music_detection/sonics/README.md
-    preprocessing/  fetch.py, download_youtube.py, prepare_clips.py, profile_audio.py, utils.py
+    preprocessing/  fetch.py, download_youtube.py, prepare_clips.py, profile_audio.py, utils.py,
+                    tag_genres.py, audit.py, leakage_check.py, relevel_clips.py, trim_clips.py, relocate_manifest.py
+  muse/                         Muse (Suno v5) evaluation: evaluate_sonics_models.py
 tests/
   shared/  m6/  sonics/         unit tests mirroring the package layout
 app.py                          launcher: `streamlit run app.py` / `make dashboard`
@@ -158,14 +163,81 @@ docs/                           mid-evaluation notes and slides
 All CLI commands, Makefile targets and run folders are unchanged by this layout. M6 runs write to
 `runs/m6_*`, SONICS runs to `runs/sonics_*`.
 
-## SONICS pipeline (MP3, Suno/Udio)
+## SONICS pipeline (Suno/Udio vs human songs) - maintained by Soham
+
+Detailed steps and module list: `src/music_detection/sonics/README.md`. Team guides for Windows:
+`docs/SONICS_setup_and_training_guide.pdf` (copy data, train), `docs/SONICS_fix_and_retrain_guide.pdf`
+(clip fix) and `docs/SONICS_guide3_evaluation_and_tests.pdf` (canonical evaluation, new SVMs, stress tests).
+
+**Data.** 85,030 clips (42,515 per class) from 14,421 human (YouTube) and 14,423 AI songs (Suno v2/v3/v3.5,
+Udio 32/130), 3 clips per song, 9.2 s, 16 kHz mono 16-bit FLAC, every clip at -20 dBFS RMS. Split 80/10/10,
+stratified by class x genre x generator; songs from the same AI prompt or human artist always share a split
+(checked: 0 songs, prompts or artists across splits). Human clips went through the same 37 kbps MP3 step as the
+SONICS AI audio, and every clip has the same steep 6.9 kHz low-pass, so codec and bandwidth match.
+
+**Shortcuts found and removed** (all found by `make sonics-shortcuts`):
+
+| Shortcut | Cause | Fix |
+|---|---|---|
+| Human clips ~2.6 dB louder | different stereo-to-mono mixdowns when levelling | `make sonics-relevel`, fixed in `prepare_clips` |
+| ~60 ms of digital silence at the start of every AI clip (AUC 1.0 alone) | seeking straight into an MP3 | `make sonics-trim` (0.4 s off each end), `prepare_clips` now seeks with 1 s pre-roll |
+| +6 dB bump at 7.25 kHz in AI clips | different MP3 encoders | 6.9 kHz FIR low-pass on every clip (in `sonics-trim`) |
+| Loudness for the SVM | MFCC 0 tracks level | each 5 s window scaled to -20 dBFS before features (`level_normalise_`) |
+
+After the fixes no simple statistic separates the classes (best single AUC 0.58; what remains is a smooth
+~2 dB dip at 2.5-5 kHz in AI clips, i.e. sound, not processing).
+
+**Results on the SONICS test split** (track level, mean over 5 s windows):
+
+| Model | AUC | Accuracy at 0.5 | Notes |
+|---|---|---|---|
+| ResNet-18 | 0.9999 | 99.87% | unchanged by the shortcut fixes; robust to codecs, filtering, pitch, noise, reversal |
+| SVM (MFCC + centroid) | 0.958 | 89.5% | was 98% with the loudness shortcut; fragile to low/high-pass filtering |
+| SONICS model on M6 | 0.55 | - | does not transfer to unseen generators |
+
+**Evaluation of real-world files.** `predict --preprocess sonics` and the dashboard's SONICS family first bring any
+file (wav, flac, mp3, m4a, opus, ogg, ...) into the training-clip format (`shared/data/canonical.py`: mono,
+16 kHz, 37 kbps MP3 round trip, 6.9 kHz low-pass), skip 5 s windows more than 20 dB below the loudest one and
+average the rest. Thresholds use the AI-leaning `flag_ai` rule (minimise false flags + 2 x missed AI songs on
+validation, never above 0.5). The dashboard has a model-family selector and a Grad-CAM view.
 
 ```bash
-make sonics-plan && make sonics-fakes && make sonics-reals   # data in ~/Datasets/SONICS
-make sonics-profile && make sonics-clips && make sonics-train
+make sonics-train                       # SVM, CNN, ensemble (SONICS targets use flag_ai thresholds)
+make sonics-classical-nomfcc0           # SVM without MFCC 0
+make sonics-retune-cnn                  # re-tune the CNN threshold only
+make sonics-shortcuts                   # shortcut battery (+ fine spectrum, per generator, confounders, bitrate)
+make sonics-importance                  # which features each SVM uses
+make sonics-stress                      # format/degradation/probe stress test + runs/stress_pipeline/report.html
+make sonics-stress-raw                  # same without preprocessing (model robustness alone)
+make sonics-predict AUDIO="a.mp3 b.m4a" # score your own files
+make dashboard-sonics
 ```
 
-See `src/music_detection/sonics/README.md` for details and the shortcut checks.
+## Muse (Suno v5, AI only) - maintained by Soham
+
+[Muse](https://huggingface.co/datasets/bolshyC/Muse) (MIT) has ~116k songs generated with Suno v5 (English and
+Chinese subsets, tar files of ~2,000 MP3s). Only the English part is used. It has no human songs; the SONICS
+human songs are the counterpart. Download (example: two parts, ~22 GB, into `~/Datasets/Muse`):
+
+```bash
+pip install -U huggingface_hub
+mkdir -p ~/Datasets/Muse/suno_en_songs && cd ~/Datasets/Muse
+for part in 01 02; do
+  hf download bolshyC/Muse --repo-type dataset --include "en_part${part}_of_35.tar" --local-dir .
+  tar -xf "en_part${part}_of_35.tar" -C suno_en_songs && rm "en_part${part}_of_35.tar"
+done
+hf download bolshyC/Muse --repo-type dataset --include "*.jsonl" "README.md" --local-dir .
+```
+
+Score Muse with the SONICS models (cross-version test: Suno v3.5 -> v5); SONICS human test clips are the negatives:
+
+```bash
+make muse-eval MUSE_ROOT=~/Datasets/Muse      # -> runs/muse_eval/summary.json, probability_hist.png
+```
+
+It also prints the Muse file format (sample rate, bitrate, channels), even before any model is available.
+A planned "esoteric" model (Muse AI + SONICS human at 48 kHz, plus lyrics) will get its own folder
+(`src/music_detection/esoteric/`) and `eso-*` targets.
 
 ## Scientific safeguards
 

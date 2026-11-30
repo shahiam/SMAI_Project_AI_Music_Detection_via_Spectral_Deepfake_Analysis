@@ -76,7 +76,17 @@ PROFILES = {
     },
 }
 PROFILE_ORDER = ["sonics", "bandlimited", "legacy", "esoteric"]
-DEFAULT_PROFILE = os.environ.get("SARCOSPECTUS_PROFILE", "sonics")
+
+
+def _first_family_with_models() -> str:
+    """Default selection when SARCOSPECTUS_PROFILE is not set: the first family whose model files exist."""
+    for key in PROFILE_ORDER:
+        if any(Path(c).is_file() for c in PROFILES[key]["modern"] + PROFILES[key]["classical"]):
+            return key
+    return "sonics"
+
+
+DEFAULT_PROFILE = os.environ.get("SARCOSPECTUS_PROFILE") or _first_family_with_models()
 if DEFAULT_PROFILE not in PROFILES:
     DEFAULT_PROFILE = "sonics"
 ACTIVE_PROFILE = DEFAULT_PROFILE

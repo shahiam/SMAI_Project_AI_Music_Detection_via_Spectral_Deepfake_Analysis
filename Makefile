@@ -48,7 +48,7 @@ SONICS_YT_EXTRA ?=
 YTDLP_PY ?= $(PY)
 SONICS_PREP := $(PY) -m music_detection.sonics.preprocessing
 
-.PHONY: help venv install test demo classical modern extract-m6 m6-manifest m6-classical m6-modern m6-train m6-bl-classical m6-bl-modern m6-bl-ensemble m6-bl sr-baseline sonics-plan sonics-fakes sonics-reals sonics-status sonics-genres sonics-audit sonics-profile sonics-clips sonics-profile-clips sonics-sr-baseline sonics-classical sonics-modern sonics-ensemble sonics-train sonics-leakage sonics-relevel sonics-trim sonics-shortcuts sonics-shortcuts-nolevel sonics-robustness sonics-breakdown sonics-crossdataset sonics-classical-nomfcc0 sonics-retune-cnn sonics-importance sonics-stress sonics-stress-raw sonics-stress-full sonics-predict train dashboard dashboard-sonics all clean
+.PHONY: help venv install test demo classical modern extract-m6 m6-manifest m6-classical m6-modern m6-train m6-bl-classical m6-bl-modern m6-bl-ensemble m6-bl sr-baseline sonics-plan sonics-fakes sonics-reals sonics-status sonics-genres sonics-audit sonics-profile sonics-clips sonics-profile-clips sonics-sr-baseline sonics-classical sonics-modern sonics-ensemble sonics-train sonics-leakage sonics-relevel sonics-trim sonics-shortcuts sonics-shortcuts-nolevel sonics-robustness sonics-breakdown sonics-crossdataset sonics-classical-nomfcc0 sonics-retune-cnn sonics-importance sonics-stress sonics-stress-raw sonics-stress-full sonics-predict muse-eval muse-genres muse-census train dashboard dashboard-sonics all clean
 
 help:
 	@echo "Sarcospectus project commands:"
@@ -86,6 +86,9 @@ help:
 	@echo "  make sonics-stress       Format/degradation stress test + HTML report (through preprocessing)"
 	@echo "  make sonics-stress-raw   Same, models alone without preprocessing"
 	@echo "  make sonics-predict AUDIO=\"a.mp3 b.wav\"  Score your own files with the SONICS models"
+	@echo "  make muse-eval          Score Muse (Suno v5) songs with the SONICS models (MUSE_ROOT=...)"
+	@echo "  make muse-genres        Genre-tag the Muse songs (same tagger as SONICS)"
+	@echo "  make muse-census        Muse clips per genre vs SONICS humans, 1:1 balancing scenarios"
 	@echo "  make train         Run both demo training branches"
 	@echo "  make dashboard     Launch the Streamlit dashboard"
 	@echo "  make dashboard-sonics  Dashboard with the SONICS models (runs/sonics_*)"
@@ -117,7 +120,7 @@ demo: install
 	$(PY) -m music_detection.cli make-demo-data --output "data/demo"
 
 classical: demo
-	$(PY) -m music_detection.cli classical --manifest "$(DEMO_MANIFEST)" --output "runs/classical"
+	$(PY) -m music_detection.cli classical --manifest "$(DEMO_MANIFEST)" --output "runs/classical" --no-level-normalise
 
 modern: demo
 	$(PY) -m music_detection.cli modern --manifest "$(DEMO_MANIFEST)" --output "runs/modern" --epochs 1 --no-pretrained
@@ -126,7 +129,7 @@ m6-manifest:
 	$(PY) -m music_detection.cli build-m6-manifest --root "$(M6_ROOT)" --output "$(M6_MANIFEST)" --include-duration
 
 m6-classical: install
-	$(PY) -m music_detection.cli classical --manifest "$(M6_MANIFEST)" --output "runs/m6_classical"
+	$(PY) -m music_detection.cli classical --manifest "$(M6_MANIFEST)" --output "runs/m6_classical" --no-level-normalise
 
 m6-modern: install
 	$(PY) -m music_detection.cli modern --manifest "$(M6_MANIFEST)" --output "runs/m6_modern" --epochs 10
@@ -136,7 +139,7 @@ m6-train: m6-classical m6-modern
 # Band-limited experiment: every clip resampled to 16 kHz so AI and human audio share the
 # same 0-8 kHz bandwidth (removes the native-sample-rate shortcut in M6).
 m6-bl-classical: install
-	$(PY) -m music_detection.cli classical --manifest "$(M6_MANIFEST)" --output "runs/m6_bl_classical" --sample-rate 16000
+	$(PY) -m music_detection.cli classical --manifest "$(M6_MANIFEST)" --output "runs/m6_bl_classical" --sample-rate 16000 --no-level-normalise
 
 m6-bl-modern: install
 	$(PY) -m music_detection.cli modern --manifest "$(M6_MANIFEST)" --output "runs/m6_bl_modern" --sample-rate 16000 --epochs 12 --augment --audio-augment
@@ -256,6 +259,21 @@ AUDIO ?=
 sonics-predict:
 	$(PY) -m music_detection.cli predict --model runs/sonics_modern/resnet18.pt --model-type modern --preprocess sonics --detailed --audio $(AUDIO)
 	$(PY) -m music_detection.cli predict --model runs/sonics_classical/svm.joblib --model-type classical --preprocess sonics --detailed --audio $(AUDIO)
+
+# ---------------- Muse (Suno v5, AI only) ----------------
+MUSE_ROOT ?= $(if $(HOME),$(HOME),$(USERPROFILE))/Datasets/Muse
+MUSE_EVAL_MODELS ?= cnn=runs/sonics_modern/resnet18.pt svm=runs/sonics_classical/svm.joblib svm_nomfcc0=runs/sonics_classical_nomfcc0/svm.joblib
+MUSE_EVAL_LIMIT ?= 1000
+# Score Muse songs with the SONICS models (canonical preprocessing); SONICS human test clips are the negatives.
+muse-eval:
+	$(PY) -m music_detection.muse.evaluate_sonics_models --muse-root "$(MUSE_ROOT)" --models $(MUSE_EVAL_MODELS) --human-manifest "$(SONICS_MANIFEST)" --limit $(MUSE_EVAL_LIMIT) --workers $(SONICS_JOBS) --out runs/muse_eval
+
+# Genre-tag every Muse song with the same AST tagger as SONICS (resumable), then count clips per genre.
+muse-genres:
+	$(PY) -m music_detection.sonics.preprocessing.tag_genres --songs-dir "$(MUSE_ROOT)/suno_en_songs" --class-name ai --key-prefix muse_ --out "$(MUSE_ROOT)/genre_tags.csv" --device $(SONICS_TAG_DEVICE)
+
+muse-census:
+	$(PY) -m music_detection.muse.census --muse-root "$(MUSE_ROOT)" --manifest "$(SONICS_MANIFEST)" --out runs/muse_census
 
 extract-m6:
 	tar -xzf "$(M6_ARCHIVE)" -C data

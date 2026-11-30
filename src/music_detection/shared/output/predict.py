@@ -33,13 +33,22 @@ from ..training.modern import _prepare_spectrogram, build_model
 
 
 # ----------------------------------------------------------------------------- scorers
+def best_device() -> str:
+    """CUDA (NVIDIA), then Apple-silicon MPS, then CPU."""
+    if torch.cuda.is_available():
+        return "cuda"
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
 class ModernScorer:
     """ResNet-18 checkpoint: AI probability for a list of 5 s audio windows."""
 
     kind = "modern"
 
     def __init__(self, model_path: str | Path, device: str | None = None):
-        self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.device = torch.device(device or best_device())
         checkpoint = torch.load(model_path, map_location=self.device)
         self.sample_rate = int(checkpoint.get("sample_rate", SAMPLE_RATE))
         self.window_duration = float(checkpoint.get("window_duration", 5.0))
@@ -87,8 +96,8 @@ class ClassicalScorer:
         return self.model.predict_proba(np.vstack([self.features(w) for w in windows]))[:, 1]
 
 
-def make_scorer(model_path: str | Path) -> ModernScorer | ClassicalScorer:
-    return ModernScorer(model_path) if str(model_path).endswith(".pt") else ClassicalScorer(model_path)
+def make_scorer(model_path: str | Path, device: str | None = None) -> ModernScorer | ClassicalScorer:
+    return ModernScorer(model_path, device) if str(model_path).endswith(".pt") else ClassicalScorer(model_path)
 
 
 # ----------------------------------------------------------------------------- windows + aggregation

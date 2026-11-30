@@ -80,8 +80,14 @@ def summarise_genres(label_probs: dict[str, float], min_confidence: float = 0.05
     }
 
 
-def list_songs(root: Path) -> list[dict]:
-    """Every audio file on disk, keyed exactly like prepare_clips keys (fake_<stem>, real_<youtube id>)."""
+def list_songs(root: Path, songs_dir: Path | None = None, cls: str = "ai", prefix: str = "") -> list[dict]:
+    """Every audio file on disk, keyed exactly like prepare_clips keys (fake_<stem>, real_<youtube id>).
+
+    With songs_dir (e.g. the Muse folder), every audio file in that folder is listed as class ``cls``
+    with keys ``prefix + stem`` instead."""
+    if songs_dir is not None:
+        return [{"key": prefix + path.stem, "class": cls, "path": path} for path in sorted(songs_dir.rglob("*"))
+                if path.suffix.lower() in AUDIO_EXTS and not path.name.startswith("._")]
     songs = []
     for cls, folder, prefix in (("ai", root / "fake_songs", "fake_"), ("human", root / "real_songs", "real_")):
         if folder.is_dir():
@@ -129,6 +135,9 @@ def main() -> None:
     parser.add_argument("--section-seconds", type=float, default=40.0, help="Must match prepare_clips")
     parser.add_argument("--min-confidence", type=float, default=0.05, help="Below this the genre is 'uncertain'")
     parser.add_argument("--limit", type=int, help="Only tag this many new songs (quick test)")
+    parser.add_argument("--songs-dir", type=Path, help="Tag every audio file in this folder instead (e.g. Muse)")
+    parser.add_argument("--class-name", default="ai", choices=["ai", "human"], help="Class of --songs-dir files")
+    parser.add_argument("--key-prefix", default="", help="Key prefix for --songs-dir files, e.g. muse_")
     args = parser.parse_args()
 
     import torch
@@ -136,7 +145,8 @@ def main() -> None:
 
     out = args.out or args.root / TAGS_FILE
     done = set(pd.read_csv(out)["key"]) if out.is_file() else set()
-    todo = [song for song in list_songs(args.root) if song["key"] not in done]
+    songs = list_songs(args.root, args.songs_dir, args.class_name, args.key_prefix)
+    todo = [song for song in songs if song["key"] not in done]
     if args.limit:
         todo = todo[: args.limit]
     print(f"{len(done)} songs already tagged, {len(todo)} to tag -> {out}", flush=True)

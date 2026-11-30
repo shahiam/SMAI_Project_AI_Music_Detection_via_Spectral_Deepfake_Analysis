@@ -36,8 +36,11 @@ def main() -> None:
     threshold = float(metrics.get("tuned_threshold", metrics.get("threshold", 0.5)))
     manifest = pd.read_csv(args.manifest)
     extra = [c for c in ("genre", "generator", "sonics_label", "year", "segment_start") if c in manifest.columns]
+    # Join on a slash-normalised path: Windows runs write predictions with backslashes, manifests use forward slashes.
+    preds["_key"] = preds["path"].astype(str).str.replace("\\", "/", regex=False)
+    manifest["_key"] = manifest["path"].astype(str).str.replace("\\", "/", regex=False)
     preds = preds.drop(columns=[c for c in extra if c in preds.columns]).merge(
-        manifest[["path", *extra]], on="path", how="left")
+        manifest[["_key", *extra]], on="_key", how="left").drop(columns="_key")
     preds["predicted_ai"] = preds["ai_probability"] >= threshold
     preds["correct"] = preds["predicted_ai"] == preds["label"].astype(bool)
     preds["class"] = preds["label"].map({0: "human", 1: "ai"})

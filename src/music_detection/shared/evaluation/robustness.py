@@ -67,7 +67,8 @@ def transform(src: Path, dst: Path, chain: str, sample_rate: int, human_bitrate:
     if dst.is_file() and dst.stat().st_size > 0:
         return True
     dst.parent.mkdir(parents=True, exist_ok=True)
-    out = ["-ac", "1", "-ar", str(sample_rate), "-c:a", "flac", str(dst)]
+    # Fixed FLAC block size: newer ffmpeg rejects a variable first frame (e.g. after -ss or areverse).
+    out = ["-ac", "1", "-ar", str(sample_rate), "-c:a", "flac", "-frame_size", "4096", str(dst)]
     if chain in ("mp3_abr", "mp3_24", "opus_32"):
         tmp = dst.with_name(dst.stem + (".tmp.opus" if chain == "opus_32" else ".tmp.mp3"))
         if chain == "mp3_abr":

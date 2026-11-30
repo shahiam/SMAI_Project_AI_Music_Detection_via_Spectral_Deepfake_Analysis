@@ -32,6 +32,26 @@ from ..data.manifest import load_manifest
 
 BANDS_HZ = [(0, 250), (250, 1000), (1000, 2000), (2000, 4000), (4000, 6000), (6000, 7000),
             (7000, 7500), (7500, 7800), (7800, 8000)]
+FLOOR_BANDS_HZ = [(0, 500), (500, 1500), (1500, 3000), (3000, 4500), (4500, 6000), (6000, 6800)]
+# MPEG-2 Layer III (16 kHz) long-block scale-factor band edges, in MDCT lines of 576 (13.9 Hz each).
+SFB_EDGES_16K = [6, 12, 18, 24, 30, 36, 44, 54, 66, 80, 96, 116, 140, 168, 200, 238, 284, 336, 396, 464]
+# Which statistics describe what. "content" = the music itself (tempo, onsets, ...), not processing.
+KIND = {
+    "level": {"rms_db", "peak_db", "crest_db", "clip_ratio", "win_level_diff_db", "frame_rms_std_db"},
+    "edge": {"n_samples", "lead_silence_ms", "trail_silence_ms", "head_rel_db", "tail_rel_db", "first1s_rel_db",
+             "last1s_rel_db", "dc_offset", "exact_zero_ratio", "silence_ratio", "silence_ratio_rel"},
+    "codec": {"tf_hole_ratio", "sfb_edge_jump_db", "edge_slope_db"},
+    "content": {"spectral_flux", "onset_rate", "ioi_cv", "rms_modulation"},
+}
+
+
+def kind_of(name: str) -> str:
+    for kind, names in KIND.items():
+        if name in names:
+            return kind
+    if name.startswith("floor_"):
+        return "codec"
+    return "spectral"
 
 
 def clip_features(path: str) -> dict | None:
@@ -82,10 +102,68 @@ def clip_features(path: str) -> dict | None:
     feats["tail_rel_db"] = 20 * np.log10((np.sqrt(np.mean(y[-edge:] ** 2)) + eps) / rms)
     feats["dc_offset"] = float(np.mean(y))
     feats["exact_zero_ratio"] = float(np.mean(y == 0))
+    second = int(sr)
+    feats["first1s_rel_db"] = 20 * np.log10((np.sqrt(np.mean(y[:second] ** 2)) + eps) / rms)
+    feats["last1s_rel_db"] = 20 * np.log10((np.sqrt(np.mean(y[-second:] ** 2)) + eps) / rms)
+    win = int(5 * sr)
+    if n > win:  # the two 5 s windows the models score: does loudness change inside a clip?
+        a, b = y[:win], y[-win:]
+        feats["win_level_diff_db"] = abs(20 * np.log10((np.sqrt(np.mean(a ** 2)) + eps) / (np.sqrt(np.mean(b ** 2)) + eps)))
+    # Codec traces. Noise floor per band: quietest 5% of frames (relative to the clip's mean spectrum level),
+    # which depends on how an encoder quantises quiet passages.
+    rel = 10 * np.log10(spec / total)
+    for lo, hi in FLOOR_BANDS_HZ:
+        band = (freqs >= lo) & (freqs < hi)
+        feats[f"floor_{lo}_{hi}_db"] = float(np.percentile(10 * np.log10(spec[:, band].sum(axis=1) / total + eps), 5))
+    # Share of time-frequency cells (0-6.5 kHz) zeroed by MP3 quantisation: a proxy for the bitrate.
+    usable = freqs < 6500
+    feats["tf_hole_ratio"] = float(np.mean(rel[:, usable] < rel[:, usable].max() - 90))
+    # Energy jumps at the MP3 scale-factor band edges vs. elsewhere (encoder structure).
+    fine = np.abs(np.fft.rfft(y[: (n // 1152) * 1152].reshape(-1, 1152) * np.hanning(1152), axis=1)) ** 2
+    fine_db = 10 * np.log10(fine.mean(axis=0) + eps)[:576]
+    jumps = np.abs(np.diff(fine_db))
+    at_edges = jumps[[e - 1 for e in SFB_EDGES_16K if e - 1 < len(jumps)]]
+    feats["sfb_edge_jump_db"] = float(np.mean(at_edges) - np.median(jumps))
+    # Content descriptors (the music, not the processing) - reported separately.
+    log_spec = np.log(spec + eps)
+    flux = np.maximum(np.diff(log_spec, axis=0), 0).sum(axis=1)
+    feats["spectral_flux"] = float(np.mean(flux))
+    threshold = np.median(flux) + 2 * np.std(flux)
+    peaks = np.flatnonzero((flux[1:-1] > flux[:-2]) & (flux[1:-1] >= flux[2:]) & (flux[1:-1] > threshold)) + 1
+    feats["onset_rate"] = len(peaks) / (n / sr)
+    intervals = np.diff(peaks)
+    feats["ioi_cv"] = float(np.std(intervals) / np.mean(intervals)) if len(intervals) > 2 else 0.0
+    env = 20 * np.log10(frame_rms)
+    env = env - env.mean()
+    ac = np.correlate(env, env, mode="full")[len(env) - 1:]
+    lags = np.arange(len(ac)) * hop / sr
+    band = (lags >= 0.25) & (lags <= 2.0)
+    feats["rms_modulation"] = float(ac[band].max() / (ac[0] + eps)) if band.any() else 0.0
     out = {k: float(v) for k, v in feats.items()}
     out["_log_spectrum"] = 10 * np.log10(mean_spec / total)
     out["_freqs"] = freqs
+    out["_fine_spectrum"] = fine_db - fine_db.mean()
     return out
+
+
+def _single_aucs(features: pd.DataFrame, labels: np.ndarray) -> pd.DataFrame:
+    rows = []
+    for name in features.columns:
+        values = features[name]
+        if values.nunique() < 2:
+            auc = 0.5
+        else:
+            auc = roc_auc_score(labels, values.fillna(values.median()))
+        rows.append({"feature": name, "kind": kind_of(name), "auc": round(max(auc, 1 - auc), 4),
+                     "higher_for": "ai" if auc >= 0.5 else "human",
+                     "ai_median": round(float(values[labels == 1].median()), 4),
+                     "human_median": round(float(values[labels == 0].median()), 4)})
+    return pd.DataFrame(rows).sort_values("auc", ascending=False)
+
+
+def _savefig(fig, path: Path) -> None:
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
 
 
 def main() -> None:
@@ -107,6 +185,7 @@ def main() -> None:
         rows = list(pool.map(clip_features, frame["path"]))
     keep = [i for i, r in enumerate(rows) if r is not None]
     spectra = np.vstack([rows[i].pop("_log_spectrum") for i in keep])
+    fine_spectra = np.vstack([rows[i].pop("_fine_spectrum") for i in keep])
     freqs = rows[keep[0]].pop("_freqs")
     for i in keep:
         rows[i].pop("_freqs", None)
@@ -116,33 +195,80 @@ def main() -> None:
     labels = frame["label"].to_numpy()[keep]
     groups = frame["track_id"].to_numpy()[keep]
 
-    single = []
-    for name in features.columns:
-        auc = roc_auc_score(labels, features[name])
-        single.append({"feature": name, "auc": round(max(auc, 1 - auc), 4),
-                       "higher_for": "ai" if auc >= 0.5 else "human",
-                       "ai_median": round(float(features[name][labels == 1].median()), 4),
-                       "human_median": round(float(features[name][labels == 0].median()), 4)})
-    single = pd.DataFrame(single).sort_values("auc", ascending=False)
+    features = features.fillna(features.median(numeric_only=True))
+    single = _single_aucs(features, labels)
 
     folds = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=args.seed)
     models = {
         "logistic_regression": make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000)),
         "gradient_boosting": HistGradientBoostingClassifier(random_state=args.seed),
     }
-    combined = {name: round(float(cross_val_score(model, features, labels, groups=groups, cv=folds,
+
+    def cv_auc(columns: list[str]) -> dict[str, float]:
+        if not columns:
+            return {}
+        return {name: round(float(cross_val_score(model, features[columns], labels, groups=groups, cv=folds,
                                                   scoring="roc_auc").mean()), 4)
                 for name, model in models.items()}
 
+    combined = cv_auc(list(features.columns))
+    by_kind = {kind: cv_auc([c for c in features.columns if kind_of(c) == kind])
+               for kind in ("level", "edge", "codec", "spectral", "content")}
+    no_content = cv_auc([c for c in features.columns if kind_of(c) != "content"])
+
     pd.set_option("display.width", 140)
     print("\nSingle statistics (AUC on their own, best first):")
-    print(single.head(15).to_string(index=False))
+    print(single.head(20).to_string(index=False))
     print(f"\nAll statistics together, 5-fold CV grouped by song: {combined}")
+    print(f"Everything except content descriptors: {no_content}")
+    print("Per kind of statistic (CV AUC): " + "; ".join(f"{k}: {v.get('gradient_boosting', float('nan'))}"
+                                                       for k, v in by_kind.items() if v))
     args.out.mkdir(parents=True, exist_ok=True)
     single.to_csv(args.out / "single_feature_auc.csv", index=False)
+
+    # Generator-specific shortcuts: each AI generator against all human clips.
+    per_generator = []
+    if "generator" in frame.columns:
+        gens = frame["generator"].to_numpy()[keep]
+        for gen in sorted(set(gens[labels == 1])):
+            mask = (labels == 0) | (gens == gen)
+            top = _single_aucs(features[mask], labels[mask]).head(5)
+            for record in top.to_dict("records"):
+                per_generator.append({"generator": gen, **record})
+        per_generator = pd.DataFrame(per_generator)
+        per_generator.to_csv(args.out / "per_generator_top.csv", index=False)
+        print("\nStrongest statistic per generator (that generator vs all human clips):")
+        print(per_generator.groupby("generator").head(1)[["generator", "feature", "kind", "auc"]].to_string(index=False))
+
+    # Metadata confounders the models never see but that could make AI and human clips differ in content.
+    confounders = {}
+    meta = frame.iloc[keep].reset_index(drop=True)
+    if "segment_start" in meta.columns and meta["segment_start"].notna().all():
+        auc = roc_auc_score(labels, meta["segment_start"])
+        confounders["segment_start_auc"] = round(max(auc, 1 - auc), 4)
+    clip_index = meta["path"].astype(str).str.extract(r"_s(\d+)\.[a-z0-9]+$")[0]
+    if clip_index.notna().any():
+        confounders["clip_index_share"] = pd.crosstab(clip_index, labels, normalize="columns").round(3).to_dict()
+    if confounders:
+        print(f"\nMetadata confounders: {confounders}")
+
+    # Bitrate: source bitrates (before our processing) and decoded-audio bitrate proxies.
+    bitrate = {}
+    profile = Path(args.manifest).parent / "sonics_profile_raw.csv"
+    if profile.is_file():
+        raw = pd.read_csv(profile)
+        bitrate["source_bitrate_kbps"] = raw.groupby("class")["bitrate_kbps"].describe()[
+            ["count", "min", "50%", "max"]].round(1).to_dict("index")
+    for name in ("tf_hole_ratio", "sfb_edge_jump_db"):
+        if name in set(single["feature"]):
+            bitrate[f"{name}_auc"] = float(single.set_index("feature").loc[name, "auc"])
+    if bitrate:
+        print(f"Bitrate check: {bitrate}")
+
     (args.out / "shortcut_summary.json").write_text(json.dumps(
-        {"n_clips": int(len(labels)), "combined_cv_auc": combined, "top_single": single.head(10).to_dict("records")},
-        indent=2))
+        {"n_clips": int(len(labels)), "combined_cv_auc": combined, "without_content_cv_auc": no_content,
+         "cv_auc_by_kind": by_kind, "top_single": single.head(10).to_dict("records"),
+         "confounders": confounders, "bitrate": bitrate}, indent=2, default=str))
     # Average spectrum per class: narrow peaks/notches in the difference point at codec/resampler fingerprints.
     ai_spec, hu_spec = spectra[labels == 1], spectra[labels == 0]
     diff = ai_spec.mean(axis=0) - hu_spec.mean(axis=0)
@@ -167,8 +293,55 @@ def main() -> None:
     top = np.argsort(-np.abs(t_stat))[:8]
     print("Largest per-frequency differences (AI minus human):",
           ", ".join(f"{freqs[i]:.0f} Hz {diff[i]:+.2f} dB" for i in sorted(top)))
-    print(f"Saved to {args.out}/ (see mean_spectrum.png). Rule of thumb: top single AUC > 0.9 or combined > 0.95 "
-          "= processing shortcut.")
+    # Fine spectrum (13.9 Hz resolution): narrow ripples left after removing the smooth trend point at
+    # encoder structure (e.g. scale-factor band edges) rather than musical content.
+    from scipy.ndimage import median_filter
+
+    fine_freqs = np.arange(fine_spectra.shape[1]) * (8000 / 576)
+    fine_diff = fine_spectra[labels == 1].mean(axis=0) - fine_spectra[labels == 0].mean(axis=0)
+    ripple = fine_diff - median_filter(fine_diff, size=11, mode="nearest")
+    usable = fine_freqs < 6600
+    top_ripple = np.argsort(-np.abs(np.where(usable, ripple, 0)))[:8]
+    fig, axes = plt.subplots(2, 1, figsize=(10, 5.5), sharex=True)
+    axes[0].plot(fine_freqs, fine_diff, lw=0.8, color="k")
+    axes[0].set_ylabel("AI minus human (dB)")
+    axes[1].plot(fine_freqs, ripple, lw=0.8, color="#b3261e")
+    for edge in SFB_EDGES_16K:
+        axes[1].axvline(edge * 8000 / 576, color="grey", lw=0.3)
+    axes[1].set_ylabel("narrow ripple (dB)")
+    axes[1].set_xlabel("frequency (Hz); grey lines = MP3 scale-factor band edges")
+    fig.suptitle("Fine spectrum difference and its narrow ripple (should be flat noise)")
+    _savefig(fig, args.out / "fine_spectrum.png")
+    max_ripple = float(np.max(np.abs(ripple[usable])))
+    print(f"Fine-spectrum ripple: max {max_ripple:.2f} dB at "
+          + ", ".join(f"{fine_freqs[i]:.0f} Hz" for i in sorted(top_ripple)))
+
+    # Group spectra: is the AI clips' 2.5-5 kHz dip the same for every generator, genre and era?
+    groups_out = []
+    meta_cols = [c for c in ("generator", "genre", "year") if c in frame.columns]
+    if meta_cols:
+        meta = frame.iloc[keep].reset_index(drop=True)
+        if "year" in meta.columns:
+            year = pd.to_numeric(meta["year"], errors="coerce")
+            meta["era"] = pd.cut(year, [0, 1989, 1999, 2009, 2019, 2100], labels=["<1990", "1990s", "2000s", "2010s", "2020s"])
+        hu_mean, ai_mean = hu_spec.mean(axis=0), ai_spec.mean(axis=0)
+        dip = (freqs >= 2500) & (freqs <= 5000)
+        rows_g = []
+        if "generator" in meta.columns:
+            for gen, idx in meta[labels == 1].groupby("generator").groups.items():
+                rows_g.append({"group": f"AI {gen}", "n": len(idx), "dip_2500_5000_db": float((spectra[idx].mean(axis=0) - hu_mean)[dip].mean())})
+        for col in ("genre", "era"):
+            if col in meta.columns:
+                for value, idx in meta[labels == 0].groupby(col, observed=True).groups.items():
+                    if len(idx) >= 30:
+                        rows_g.append({"group": f"human {col}={value}", "n": len(idx),
+                                       "dip_2500_5000_db": float((ai_mean - spectra[idx].mean(axis=0))[dip].mean())})
+        groups_out = pd.DataFrame(rows_g)
+        groups_out.to_csv(args.out / "group_spectra.csv", index=False)
+        print("\nAI-minus-human level at 2.5-5 kHz per group (AI generator vs all humans; all AI vs human group):")
+        print(groups_out.to_string(index=False))
+    print(f"\nSaved to {args.out}/ (mean_spectrum.png, fine_spectrum.png, per_generator_top.csv, group_spectra.csv). "
+          "Rule of thumb: a non-content single AUC > 0.9 or combined > 0.95 = processing shortcut.")
 
 
 if __name__ == "__main__":

@@ -29,14 +29,18 @@ if not st.runtime.exists():
         )
 
 
-# Which trained models the dashboard serves. Switch with the SARCOSPECTUS_PROFILE env var.
-#   legacy      - original 44.1 kHz M6 models with the hand-set cutoffs (current default)
-#   bandlimited - 16 kHz shortcut-free models; thresholds/ensemble weight tuned on validation
-#                 (better on M6, but misses modern Suno-style covers; kept for later work)
-#   sonics      - 16 kHz models trained on the SONICS clips (Suno/Udio vs YouTube songs);
-#                 thresholds/ensemble weight tuned on validation
+# Which trained models the dashboard serves. Chosen in the UI ("Model family"); the
+# SARCOSPECTUS_PROFILE env var only sets the default selection.
+#   sonics      - 16 kHz models trained on the SONICS clips (Suno/Udio vs YouTube songs). Uploads are
+#                 first brought into the canonical SONICS clip format (mono, 16 kHz, 37 kbps MP3,
+#                 6.9 kHz low-pass), exactly like the training clips.
+#   bandlimited - 16 kHz M6 models (plain resampling, no MP3 step - that is how they were trained)
+#   legacy      - original 44.1 kHz M6 models with the hand-set cutoffs
+#   esoteric    - placeholder for the planned 48 kHz + lyrics model (not trained yet)
 PROFILES = {
     "legacy": {
+        "label": "M6 legacy (44.1 kHz)",
+        "preprocess": "none",
         "modern": ["runs/m6_modern/resnet18.pt", "runs/modern/resnet18.pt"],
         "classical": ["runs/m6_classical/svm.joblib", "runs/classical/svm.joblib"],
         "modern_threshold": 0.70,
@@ -44,6 +48,8 @@ PROFILES = {
         "ensemble": {"modern_weight": 0.40, "threshold": 0.55},
     },
     "bandlimited": {
+        "label": "M6 band-limited (16 kHz)",
+        "preprocess": "none",
         "modern": ["runs/m6_bl_modern/resnet18.pt"],
         "classical": ["runs/m6_bl_classical/svm.joblib"],
         "modern_threshold": None,  # None = use the threshold stored with the model
@@ -51,14 +57,29 @@ PROFILES = {
         "ensemble": "runs/m6_bl_ensemble/ensemble.json",
     },
     "sonics": {
+        "label": "SONICS (Suno / Udio vs human songs)",
+        "preprocess": "sonics",
         "modern": ["runs/sonics_modern/resnet18.pt"],
         "classical": ["runs/sonics_classical/svm.joblib"],
         "modern_threshold": None,  # None = use the threshold stored with the model
         "classical_threshold": None,
         "ensemble": "runs/sonics_ensemble/ensemble.json",
     },
+    "esoteric": {
+        "label": "Esoteric (48 kHz + lyrics, planned)",
+        "preprocess": "none",
+        "modern": ["runs/esoteric_modern/model.pt"],
+        "classical": ["runs/esoteric_classical/svm.joblib"],
+        "modern_threshold": None,
+        "classical_threshold": None,
+        "ensemble": "runs/esoteric_ensemble/ensemble.json",
+    },
 }
-ACTIVE_PROFILE = os.environ.get("SARCOSPECTUS_PROFILE", "legacy")
+PROFILE_ORDER = ["sonics", "bandlimited", "legacy", "esoteric"]
+DEFAULT_PROFILE = os.environ.get("SARCOSPECTUS_PROFILE", "sonics")
+if DEFAULT_PROFILE not in PROFILES:
+    DEFAULT_PROFILE = "sonics"
+ACTIVE_PROFILE = DEFAULT_PROFILE
 PROFILE = PROFILES[ACTIVE_PROFILE]
 
 
@@ -70,7 +91,7 @@ def first_existing(kind: str) -> Path:
 
 
 def load_ensemble_config() -> dict | None:
-    """Blend weight + threshold: fixed for legacy, fitted on validation for bandlimited."""
+    """Blend weight + threshold: fixed for legacy, fitted on validation for the others."""
     config = PROFILE["ensemble"]
     if isinstance(config, dict):
         return config
@@ -183,8 +204,8 @@ st.markdown(
     <div class="hero-copy">
       <div class="eyebrow">AI music detection · spectral deepfake analysis · team sarcosuchus</div>
       <h1>Find the signal<br>lurking beneath the <span class="accent">sound.</span></h1>
-      <p>Upload audio tracks to inspect their sub-surface spectral and acoustic deepfake fingerprint. Powered by full-track window aggregation, calibrated low-FPR decision rules, and hybrid neural-acoustic ensembling.</p>
-      <div class="hero-meta"><div>MODELS <span>RESNET-18 / SVM / HYBRID</span></div><div>SCANNING <span>FULL-TRACK WINDOWING</span></div><div>CALIBRATION <span>LOW FALSE-POSITIVE TUNED</span></div></div>
+      <p>Upload audio tracks to inspect their sub-surface spectral and acoustic deepfake fingerprint. Powered by format canonicalisation, full-track window aggregation, AI-leaning calibrated thresholds, hybrid neural-acoustic ensembling and Grad-CAM explanations.</p>
+      <div class="hero-meta"><div>MODELS <span>RESNET-18 / SVM / HYBRID</span></div><div>SCANNING <span>FULL-TRACK WINDOWING</span></div><div>EXPLAIN <span>GRAD-CAM</span></div></div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -207,16 +228,35 @@ with left:
     with upload_step:
         st.markdown('<div class="step" style="text-align: center;">01 / INPUT</div>', unsafe_allow_html=True)
 
+    family_keys = [k for k in PROFILE_ORDER if k in PROFILES]
+    ACTIVE_PROFILE = st.selectbox(
+        "Model family",
+        family_keys,
+        index=family_keys.index(DEFAULT_PROFILE),
+        format_func=lambda k: PROFILES[k]["label"],
+        help="SONICS models were trained on Suno/Udio vs human songs and get canonical preprocessing; "
+        "M6 models were trained on the M6 dataset.",
+    )
+    PROFILE = PROFILES[ACTIVE_PROFILE]
+    missing = [kind for kind in ("modern", "classical") if not first_existing(kind).is_file()]
+    if ACTIVE_PROFILE == "esoteric":
+        st.info("The esoteric model (48 kHz + lyrics) is planned but not trained yet.")
+    elif missing:
+        st.warning(f"No trained {' / '.join(missing)} model found for this family ({', '.join(str(first_existing(k)) for k in missing)}).")
+
     selected_model = st.radio(
         "Choose detection architecture",
         ["Hybrid Ensemble (Modern + Classical)", "Modern ResNet-18", "Classical SVM"],
         horizontal=True,
-        help="Hybrid Ensemble averages the ResNet-18 and SVM probabilities. The weight and cutoff are fitted on the M6 validation split.",
+        help="Hybrid Ensemble averages the ResNet-18 and SVM probabilities with a weight and cutoff fitted on validation.",
     )
 
+    preprocess_note = ("Canonical SONICS format (mono · 16 kHz · 37 kbps MP3 · 6.9 kHz low-pass)"
+                       if PROFILE["preprocess"] == "sonics" else "Plain resampling to the model's rate")
     st.markdown(
         '<div style="font-size: .78rem; color: var(--muted); margin-top: .4rem; margin-bottom: 1.1rem;">'
-        '⚡ <b style="color: var(--cyan);">Optimized Parameters Auto-Applied</b>: 5.0s windowing · Full-track aggregation · Calibrated threshold (protects human tracks from false positives)'
+        f'⚡ <b style="color: var(--cyan);">Auto-applied</b>: {preprocess_note} · 5 s windows · quiet windows '
+        '(&gt;20 dB below the loudest) skipped · AI-leaning tuned threshold'
         '</div>',
         unsafe_allow_html=True,
     )
@@ -270,6 +310,8 @@ with left:
                             aggregation="mean",
                             threshold=PROFILE["modern_threshold"],
                             detailed=True,
+                            preprocess=PROFILE["preprocess"],
+                            return_audio=True,
                         )
                         c_df = predict_classical_files(
                             classical_path,
@@ -279,6 +321,7 @@ with left:
                             aggregation="mean",
                             threshold=PROFILE["classical_threshold"],
                             detailed=True,
+                            preprocess=PROFILE["preprocess"],
                         )
 
                         ens_rows = []
@@ -303,7 +346,8 @@ with left:
                             c_segs = c_row["segments"]
                             blended_segs = []
                             for idx in range(min(len(m_segs), len(c_segs))):
-                                s_prob = (
+                                skipped = bool(m_segs[idx].get("skipped") or c_segs[idx].get("skipped"))
+                                s_prob = float("nan") if skipped else (
                                     modern_weight * m_segs[idx]["probability"]
                                     + (1.0 - modern_weight) * c_segs[idx]["probability"]
                                 )
@@ -313,11 +357,13 @@ with left:
                                         "start_sec": m_segs[idx]["start_sec"],
                                         "end_sec": m_segs[idx]["end_sec"],
                                         "probability": s_prob,
-                                        "flagged": bool(s_prob >= ens_thresh),
+                                        "skipped": skipped,
+                                        "flagged": bool(not skipped and s_prob >= ens_thresh),
                                     }
                                 )
 
                             flagged_count = sum(1 for s in blended_segs if s["flagged"])
+                            scored_count = sum(1 for s in blended_segs if not s["skipped"])
                             ens_rows.append(
                                 {
                                     "filename": file_name_map.get(m_row["filename"], m_row["filename"]),
@@ -326,13 +372,16 @@ with left:
                                     "prediction": pred,
                                     "confidence": conf,
                                     "flagged_windows": flagged_count,
-                                    "total_windows": len(blended_segs),
+                                    "total_windows": scored_count,
+                                    "skipped_windows": len(blended_segs) - scored_count,
                                     "threshold": ens_thresh,
                                     "segments": blended_segs,
                                 }
                             )
                         detailed_df = pd.DataFrame(ens_rows)
                         threshold_used = ens_thresh
+                        track_audio = {file_name_map.get(r["filename"], r["filename"]): (r["audio"], r["sample_rate"])
+                                       for _, r in m_df.iterrows()}
 
                     elif selected_model == "Modern ResNet-18":
                         detailed_df = predict_modern_files(
@@ -343,10 +392,14 @@ with left:
                             aggregation="mean",
                             threshold=PROFILE["modern_threshold"],  # None = tuned value stored in the checkpoint
                             detailed=True,
+                            preprocess=PROFILE["preprocess"],
+                            return_audio=True,
                         )
                         threshold_used = float(detailed_df["threshold"].iloc[0])
                         detailed_df["filename"] = detailed_df["filename"].map(lambda f: file_name_map.get(f, f))
                         detailed_df.insert(1, "model", "Modern ResNet-18")
+                        track_audio = {r["filename"]: (r["audio"], r["sample_rate"]) for _, r in detailed_df.iterrows()}
+                        detailed_df = detailed_df.drop(columns=["audio", "sample_rate"])
 
                     else:  # Classical SVM
                         detailed_df = predict_classical_files(
@@ -357,15 +410,21 @@ with left:
                             aggregation="mean",
                             threshold=PROFILE["classical_threshold"],  # None = tuned value stored with the model
                             detailed=True,
+                            preprocess=PROFILE["preprocess"],
                         )
                         threshold_used = float(detailed_df["threshold"].iloc[0])
                         detailed_df["filename"] = detailed_df["filename"].map(lambda f: file_name_map.get(f, f))
                         detailed_df.insert(1, "model", "Classical SVM")
+                        track_audio = {}
 
             st.session_state["analysis_detailed"] = detailed_df
             st.session_state["threshold_used"] = threshold_used
             st.session_state["model_used"] = selected_model
             st.session_state["model_paths"] = f"{modern_path} · {classical_path}"
+            st.session_state["profile_used"] = ACTIVE_PROFILE
+            st.session_state["modern_path_used"] = str(modern_path)
+            st.session_state["track_audio"] = track_audio
+            st.session_state["explanations"] = {}
     else:
         st.markdown(
             '<div class="hint">Upload audio files · Full-track temporal windowing scans beyond the initial 5 seconds · For research use only</div>',
@@ -414,8 +473,8 @@ with left:
                 {
                     "Time (seconds)": f"{s['start_sec']:.1f}s - {s['end_sec']:.1f}s",
                     "Timestamp": s["start_sec"],
-                    "AI Probability (%)": round(s["probability"] * 100, 2),
-                    "Status": "⚠️ Flagged" if s["flagged"] else "✓ Clean",
+                    "AI Probability (%)": None if s.get("skipped") else round(s["probability"] * 100, 2),
+                    "Status": "· Skipped (quiet)" if s.get("skipped") else ("⚠️ Flagged" if s["flagged"] else "✓ Clean"),
                 }
                 for s in segments
             ]
@@ -425,7 +484,8 @@ with left:
         st.area_chart(chart_df, color="#62e4e6")
         st.caption(
             f"Decision threshold cutoff: **{st.session_state['threshold_used']*100:.1f}%** "
-            f"· profile `{ACTIVE_PROFILE}` · models: `{st.session_state.get('model_paths', '')}`"
+            f"· family `{st.session_state.get('profile_used', ACTIVE_PROFILE)}` · models: `{st.session_state.get('model_paths', '')}`"
+            f" · skipped quiet windows: {int(selected_row.get('skipped_windows', 0) or 0)}"
         )
 
         with st.expander("View window-by-window details", expanded=False):
@@ -434,6 +494,51 @@ with left:
                 hide_index=True,
                 use_container_width=True,
             )
+
+        # Grad-CAM: where the ResNet-18 found evidence for "AI"
+        audio_store = st.session_state.get("track_audio", {})
+        if selected_name in audio_store and audio_store[selected_name][0] is not None:
+            st.markdown("#### 🔍 Explain the ResNet-18 decision (Grad-CAM)")
+            layer_choice = st.radio(
+                "Map resolution",
+                ["Coarse (layer4, 7×7 per window)", "Fine (layer3, 14×14 per window)"],
+                horizontal=True,
+                key="gradcam_layer",
+            )
+            layer = "layer4" if layer_choice.startswith("Coarse") else "layer3"
+            cache_key = f"{selected_name}|{layer}"
+            if st.button("Generate Grad-CAM heatmap", use_container_width=True):
+                from music_detection.shared.output.gradcam import explain_track
+
+                audio, sample_rate = audio_store[selected_name]
+                with st.spinner("Computing Grad-CAM over the whole track..."):
+                    st.session_state["explanations"][cache_key] = explain_track(
+                        st.session_state["modern_path_used"], audio, sample_rate, layer=layer
+                    )
+            explanation = st.session_state.get("explanations", {}).get(cache_key)
+            if explanation is not None:
+                import io
+
+                import soundfile as sf
+
+                from music_detection.shared.output.gradcam import explanation_figure, top_ai_regions
+
+                modern_cut = st.session_state["threshold_used"] if st.session_state.get("model_used") == "Modern ResNet-18" else None
+                st.pyplot(explanation_figure(explanation, modern_cut), use_container_width=True)
+                st.caption(
+                    "Bright regions pushed the ResNet-18 towards AI; each window is weighted by its AI probability "
+                    "and the map is normalised over the whole track. The right panel shows which frequency bands "
+                    "carried the evidence. Grad-CAM is coarse and shows where, not why."
+                )
+                audio, sample_rate = audio_store[selected_name]
+                for region in top_ai_regions(explanation):
+                    start, end = region["start_sec"], region["end_sec"]
+                    st.write(f"Most AI-like region: {start:.1f}s – {end:.1f}s · AI probability {region['probability'] * 100:.1f}%")
+                    buffer = io.BytesIO()
+                    sf.write(buffer, audio[int(start * sample_rate):int(end * sample_rate)], sample_rate, format="WAV")
+                    st.audio(buffer.getvalue(), format="audio/wav")
+        elif st.session_state.get("model_used") == "Classical SVM":
+            st.caption("Grad-CAM is available for the ResNet-18 and the Hybrid Ensemble (not for the SVM).")
 
     st.markdown(
         '<div class="pipeline"><b>UPLOAD</b><span class="arrow">→</span><span>FULL-TRACK WINDOWING</span><span class="arrow">→</span><span>CALIBRATED RESULTS</span></div>',

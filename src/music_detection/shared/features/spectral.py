@@ -112,12 +112,48 @@ def log_mel_spectrogram(source: str | Path | np.ndarray, sr: int = SAMPLE_RATE) 
     return librosa.power_to_db(mel, ref=np.max).astype(np.float32)
 
 
-def classical_features(source: str | Path | np.ndarray, sr: int = SAMPLE_RATE) -> np.ndarray:
-    """Extract MFCC and spectral centroid features from an audio path or in-memory array."""
+LEVEL_TARGET_DB = -20.0
+
+
+def normalise_level(audio: np.ndarray, target_db: float = LEVEL_TARGET_DB) -> np.ndarray:
+    """Scale to a fixed RMS level (no clipping: float audio). Makes any feature gain-invariant."""
+    audio = np.asarray(audio, dtype=np.float32)
+    rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64)))) if audio.size else 0.0
+    if rms < 1e-7:
+        return audio
+    return (audio * (10 ** (target_db / 20) / rms)).astype(np.float32)
+
+
+def window_level_db(audio: np.ndarray) -> float:
+    rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64)))) if len(audio) else 0.0
+    return 20 * np.log10(rms + 1e-12)
+
+
+def quiet_window_mask(levels_db: list[float] | np.ndarray, relative_db: float | None = 20.0,
+                      floor_db: float = -55.0) -> np.ndarray:
+    """True for windows to skip: more than ``relative_db`` below the loudest window of the track,
+    or below ``floor_db`` dBFS (digital silence). The loudest window is always kept."""
+    levels = np.asarray(levels_db, dtype=float)
+    if levels.size == 0 or relative_db is None:
+        return np.zeros(levels.size, dtype=bool)
+    skip = (levels < levels.max() - relative_db) | (levels < floor_db)
+    skip[int(np.argmax(levels))] = False
+    return skip
+
+
+def classical_features(source: str | Path | np.ndarray, sr: int = SAMPLE_RATE, level_normalise: bool = False,
+                       drop_mfcc0: bool = False) -> np.ndarray:
+    """Extract MFCC and spectral centroid features from an audio path or in-memory array.
+
+    level_normalise: scale the window to -20 dBFS RMS first, so the gain of the audio cannot matter.
+    drop_mfcc0: leave out MFCC 0 (mean and std), the coefficient that tracks overall log energy.
+    """
     if isinstance(source, (str, Path)):
         audio, _ = load_audio(source, sr)
     else:
         audio = source
+    if level_normalise:
+        audio = normalise_level(audio)
     n_fft, hop_length = stft_params(sr)
     mfcc = librosa.feature.mfcc(
         y=audio, sr=sr, n_mfcc=20, n_fft=n_fft, hop_length=hop_length
@@ -125,7 +161,15 @@ def classical_features(source: str | Path | np.ndarray, sr: int = SAMPLE_RATE) -
     centroid = librosa.feature.spectral_centroid(
         y=audio, sr=sr, n_fft=n_fft, hop_length=hop_length
     )
+    if drop_mfcc0:
+        mfcc = mfcc[1:]
     return np.concatenate([mfcc.mean(axis=1), mfcc.std(axis=1), centroid.mean(axis=1), centroid.std(axis=1)])
+
+
+def classical_feature_names(drop_mfcc0: bool = False) -> list[str]:
+    first = 1 if drop_mfcc0 else 0
+    return ([f"mfcc{i}_mean" for i in range(first, 20)] + [f"mfcc{i}_std" for i in range(first, 20)]
+            + ["centroid_mean", "centroid_std"])
 
 
 def extract_windowed_spectrograms(

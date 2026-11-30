@@ -30,7 +30,7 @@ def main() -> None:
     classical.add_argument(
         "--threshold-criterion",
         default="low_fpr",
-        choices=["low_fpr", "f1", "youden", "cost_sensitive"],
+        choices=["low_fpr", "f1", "youden", "cost_sensitive", "flag_ai"],
         help="Criterion for tuning decision threshold",
     )
     classical.add_argument("--target-fpr", type=float, default=0.02, help="Target max FPR for low_fpr criterion")
@@ -42,6 +42,9 @@ def main() -> None:
     )
     classical.add_argument("--train-crops", type=int, default=2, help="Random 5 s windows per training clip")
     classical.add_argument("--jobs", type=int, default=-1, help="Parallel feature-extraction processes")
+    classical.add_argument("--no-level-normalise", action="store_true",
+                           help="Do NOT scale each 5 s window to -20 dBFS RMS before features (old behaviour)")
+    classical.add_argument("--drop-mfcc0", action="store_true", help="Leave out MFCC 0 (log-energy) mean/std")
 
     modern = subparsers.add_parser("modern", help="Train and evaluate ResNet-18 modern branch")
     modern.add_argument("--manifest", required=True)
@@ -65,7 +68,7 @@ def main() -> None:
     modern.add_argument(
         "--threshold-criterion",
         default="low_fpr",
-        choices=["low_fpr", "f1", "youden", "cost_sensitive"],
+        choices=["low_fpr", "f1", "youden", "cost_sensitive", "flag_ai"],
         help="Criterion for tuning decision threshold on validation set",
     )
     modern.add_argument("--target-fpr", type=float, default=0.02, help="Target max FPR for low_fpr criterion")
@@ -82,7 +85,7 @@ def main() -> None:
     ensemble.add_argument("--classical", required=True, help="Classical run directory (with predictions_*.csv)")
     ensemble.add_argument("--modern", required=True, help="Modern run directory (with predictions_*.csv)")
     ensemble.add_argument("--output", required=True)
-    ensemble.add_argument("--criterion", default="low_fpr", choices=["low_fpr", "f1", "youden", "cost_sensitive"])
+    ensemble.add_argument("--criterion", default="low_fpr", choices=["low_fpr", "f1", "youden", "cost_sensitive", "flag_ai"])
     ensemble.add_argument("--target-fpr", type=float, default=0.02)
 
     baseline = subparsers.add_parser("sr-baseline", help="Shortcut check: predict the label from native sample rate only")
@@ -94,7 +97,7 @@ def main() -> None:
     tune.add_argument("--model", required=True)
     tune.add_argument("--model-type", choices=["modern", "classical"], default="modern")
     tune.add_argument("--split", default="val", help="Split to tune threshold on (val or train)")
-    tune.add_argument("--criterion", default="low_fpr", choices=["low_fpr", "f1", "youden", "cost_sensitive"])
+    tune.add_argument("--criterion", default="low_fpr", choices=["low_fpr", "f1", "youden", "cost_sensitive", "flag_ai"])
     tune.add_argument("--target-fpr", type=float, default=0.02)
 
     predict = subparsers.add_parser("predict", help="Predict on audio tracks with full-track window aggregation")
@@ -106,6 +109,10 @@ def main() -> None:
     predict.add_argument("--aggregation", choices=["mean", "median", "max"], default="mean")
     predict.add_argument("--threshold", type=float, default=None)
     predict.add_argument("--detailed", action="store_true")
+    predict.add_argument("--preprocess", choices=["none", "sonics"], default="none",
+                         help="sonics = canonical SONICS clip format first (use for models trained on SONICS)")
+    predict.add_argument("--skip-quiet-db", type=float, default=20.0,
+                         help="Skip windows this many dB below the loudest window (negative = keep all)")
 
     manifest = subparsers.add_parser("build-m6-manifest", help="Build manifest from M6 database")
     manifest.add_argument("--root", required=True)
@@ -126,6 +133,8 @@ def main() -> None:
                 sample_rate=args.sample_rate,
                 train_crops=args.train_crops,
                 jobs=args.jobs,
+                level_normalise=not args.no_level_normalise,
+                drop_mfcc0=args.drop_mfcc0,
             )
         )
     elif args.command == "modern":
@@ -189,6 +198,8 @@ def main() -> None:
             aggregation=args.aggregation,
             threshold=args.threshold,
             detailed=args.detailed,
+            preprocess=args.preprocess,
+            skip_quiet_db=None if args.skip_quiet_db < 0 else args.skip_quiet_db,
         )
         if args.detailed:
             for _, row in df.iterrows():
@@ -198,6 +209,9 @@ def main() -> None:
                 print(f"  Flagged Windows: {row['flagged_windows']}/{row['total_windows']}")
                 print("  Segments:")
                 for seg in row["segments"]:
+                    if seg.get("skipped"):
+                        print(f"    {seg['start_sec']:6.2f}s - {seg['end_sec']:6.2f}s:   ---  [SKIPPED, quiet]")
+                        continue
                     flag = "[FLAGGED]" if seg["flagged"] else "[OK]"
                     print(f"    {seg['start_sec']:6.2f}s - {seg['end_sec']:6.2f}s: {seg['probability']*100:5.1f}% {flag}")
         else:

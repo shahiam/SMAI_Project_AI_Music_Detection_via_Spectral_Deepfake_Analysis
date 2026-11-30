@@ -53,7 +53,7 @@ def process(path: str, opts: dict) -> dict:
     target_len = expected - 2 * trim
     if len(y) == target_len:
         return {"status": "already_trimmed", "lead_gap_ms": leading_gap(y, sr)}
-    if len(y) != expected:
+    if len(y) < trim + target_len:  # slightly short clips (a few human sections end <20 ms early) are fine
         return {"status": "unexpected_length", "lead_gap_ms": leading_gap(y, sr), "samples": len(y)}
     gap_ms = leading_gap(y, sr)
     if opts["lowpass"]:

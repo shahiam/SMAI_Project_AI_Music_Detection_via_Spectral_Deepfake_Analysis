@@ -50,3 +50,13 @@ def test_tune_threshold_cost_sensitive_penalizes_false_positives():
     # 5x penalty on FP
     result = tune_threshold(labels, probs, criterion="cost_sensitive", cost_fp=5.0, cost_fn=1.0)
     assert result["metrics_at_optimal"]["false_positives"] <= result["metrics_at_0_5"]["false_positives"]
+
+
+def test_tune_threshold_flag_ai_leans_towards_flagging():
+    rng = np.random.default_rng(0)
+    labels = np.array([0] * 200 + [1] * 200)
+    probs = np.concatenate([rng.uniform(0.0, 0.6, 200), rng.uniform(0.4, 1.0, 200)])
+    flag = tune_threshold(labels, probs, criterion="flag_ai")
+    low_fpr = tune_threshold(labels, probs, criterion="low_fpr", target_fpr=0.02)
+    assert flag["optimal_threshold"] <= 0.5
+    assert flag["metrics_at_optimal"]["recall"] >= low_fpr["metrics_at_optimal"]["recall"]

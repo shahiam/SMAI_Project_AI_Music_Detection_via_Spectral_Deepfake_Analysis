@@ -28,6 +28,8 @@ def tune_threshold(
     - 'youden': Maximizes Youden's J statistic (Sensitivity + Specificity - 1).
     - 'cost_sensitive': Minimizes cost = cost_fp * FP + cost_fn * FN.
     - 'balanced_accuracy': Maximizes average of TPR and TNR.
+    - 'flag_ai': leans towards flagging AI. Minimises FP + 2 x FN (a missed AI song costs twice a
+      false flag); when several thresholds tie, takes the middle of that range; never above 0.5.
     """
     labels_arr = np.asarray(labels, dtype=int)
     probs_arr = np.asarray(probabilities, dtype=float)
@@ -91,6 +93,11 @@ def tune_threshold(
         best = max(records, key=lambda r: (r["youden"], -r["fpr"]))
     elif criterion == "cost_sensitive":
         best = min(records, key=lambda r: (r["cost"], -r["f1"]))
+    elif criterion == "flag_ai":
+        costs = np.array([r["fp"] + 2.0 * r["fn"] for r in records])
+        tied = [r for r, c in zip(records, costs) if c <= costs.min() + 1e-9]
+        middle = float(np.median([r["threshold"] for r in tied]))
+        best = min(records, key=lambda r: abs(r["threshold"] - min(middle, 0.5)))
     elif criterion == "balanced_accuracy":
         best = max(records, key=lambda r: (r["balanced_accuracy"], -r["fpr"]))
     else:

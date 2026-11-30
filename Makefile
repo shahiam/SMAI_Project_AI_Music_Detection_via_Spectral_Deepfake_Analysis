@@ -48,7 +48,7 @@ SONICS_YT_EXTRA ?=
 YTDLP_PY ?= $(PY)
 SONICS_PREP := $(PY) -m music_detection.sonics.preprocessing
 
-.PHONY: help venv install test demo classical modern extract-m6 m6-manifest m6-classical m6-modern m6-train m6-bl-classical m6-bl-modern m6-bl-ensemble m6-bl sr-baseline sonics-plan sonics-fakes sonics-reals sonics-status sonics-genres sonics-audit sonics-profile sonics-clips sonics-profile-clips sonics-sr-baseline sonics-classical sonics-modern sonics-ensemble sonics-train sonics-leakage sonics-relevel sonics-trim sonics-shortcuts sonics-shortcuts-nolevel sonics-robustness sonics-breakdown sonics-crossdataset train dashboard dashboard-sonics all clean
+.PHONY: help venv install test demo classical modern extract-m6 m6-manifest m6-classical m6-modern m6-train m6-bl-classical m6-bl-modern m6-bl-ensemble m6-bl sr-baseline sonics-plan sonics-fakes sonics-reals sonics-status sonics-genres sonics-audit sonics-profile sonics-clips sonics-profile-clips sonics-sr-baseline sonics-classical sonics-modern sonics-ensemble sonics-train sonics-leakage sonics-relevel sonics-trim sonics-shortcuts sonics-shortcuts-nolevel sonics-robustness sonics-breakdown sonics-crossdataset sonics-classical-nomfcc0 sonics-retune-cnn sonics-importance sonics-stress sonics-stress-raw sonics-stress-full sonics-predict train dashboard dashboard-sonics all clean
 
 help:
 	@echo "Sarcospectus project commands:"
@@ -80,6 +80,12 @@ help:
 	@echo "  make sonics-robustness Re-score test clips under codec/band/loudness changes (MODEL=..., TYPE=...)"
 	@echo "  make sonics-breakdown  Test accuracy per genre / generator / era (SONICS_DIAG_RUN=runs/sonics_modern)"
 	@echo "  make sonics-crossdataset  SONICS model on M6 test clips and M6 band-limited model on SONICS"
+	@echo "  make sonics-classical-nomfcc0  SVM without MFCC 0 (log energy)"
+	@echo "  make sonics-retune-cnn   Re-tune the CNN threshold with the AI-leaning rule (no retraining)"
+	@echo "  make sonics-importance   Which features each SVM relies on (permutation importance)"
+	@echo "  make sonics-stress       Format/degradation stress test + HTML report (through preprocessing)"
+	@echo "  make sonics-stress-raw   Same, models alone without preprocessing"
+	@echo "  make sonics-predict AUDIO=\"a.mp3 b.wav\"  Score your own files with the SONICS models"
 	@echo "  make train         Run both demo training branches"
 	@echo "  make dashboard     Launch the Streamlit dashboard"
 	@echo "  make dashboard-sonics  Dashboard with the SONICS models (runs/sonics_*)"
@@ -179,13 +185,21 @@ sonics-sr-baseline: install
 	$(PY) -m music_detection.cli sr-baseline --manifest "$(SONICS_MANIFEST)" --output "runs/sonics_sr_baseline.json"
 
 sonics-classical: install
-	$(PY) -m music_detection.cli classical --manifest "$(SONICS_MANIFEST)" --output "runs/sonics_classical" --sample-rate 16000
+	$(PY) -m music_detection.cli classical --manifest "$(SONICS_MANIFEST)" --output "runs/sonics_classical" --sample-rate 16000 --threshold-criterion flag_ai
+
+# Same SVM without MFCC 0 (the log-energy coefficient): how much does it rely on it?
+sonics-classical-nomfcc0: install
+	$(PY) -m music_detection.cli classical --manifest "$(SONICS_MANIFEST)" --output "runs/sonics_classical_nomfcc0" --sample-rate 16000 --threshold-criterion flag_ai --drop-mfcc0
 
 sonics-modern: install
-	$(PY) -m music_detection.cli modern --manifest "$(SONICS_MANIFEST)" --output "runs/sonics_modern" --sample-rate 16000 --epochs 12 --augment --audio-augment
+	$(PY) -m music_detection.cli modern --manifest "$(SONICS_MANIFEST)" --output "runs/sonics_modern" --sample-rate 16000 --epochs 12 --augment --audio-augment --threshold-criterion flag_ai
+
+# Re-tune the trained CNN's threshold on validation with the AI-leaning rule (no retraining).
+sonics-retune-cnn: install
+	$(PY) -m music_detection.cli tune-threshold --manifest "$(SONICS_MANIFEST)" --model runs/sonics_modern/resnet18.pt --model-type modern --criterion flag_ai
 
 sonics-ensemble: install
-	$(PY) -m music_detection.cli ensemble --classical "runs/sonics_classical" --modern "runs/sonics_modern" --output "runs/sonics_ensemble"
+	$(PY) -m music_detection.cli ensemble --classical "runs/sonics_classical" --modern "runs/sonics_modern" --output "runs/sonics_ensemble" --criterion flag_ai
 
 sonics-train: sonics-classical sonics-modern sonics-ensemble
 
@@ -217,6 +231,31 @@ sonics-crossdataset:
 
 sonics-robustness:
 	$(PY) -m music_detection.shared.evaluation.robustness --manifest "$(SONICS_MANIFEST)" --model "$(SONICS_DIAG_MODEL)" --model-type $(SONICS_DIAG_TYPE) --out "runs/robustness_$(SONICS_DIAG_TYPE)"
+
+# Permutation importance: which features each SVM relies on.
+sonics-importance:
+	$(PY) -m music_detection.shared.evaluation.feature_importance --manifest "$(SONICS_MANIFEST)" --model runs/sonics_classical/svm.joblib --out runs/importance_svm
+	$(PY) -m music_detection.shared.evaluation.feature_importance --manifest "$(SONICS_MANIFEST)" --model runs/sonics_classical_nomfcc0/svm.joblib --out runs/importance_svm_nomfcc0
+
+# Stress test + HTML robustness report. "pipeline" = through canonical preprocessing (what the dashboard
+# does); "raw" = the models alone, no preprocessing. Resumable: rerun the same command after Ctrl-C.
+SONICS_STRESS_MODELS ?= cnn=runs/sonics_modern/resnet18.pt svm=runs/sonics_classical/svm.joblib svm_nomfcc0=runs/sonics_classical_nomfcc0/svm.joblib
+SONICS_STRESS_PER_CLASS ?= 250
+SONICS_STRESS_FLAGS = --manifest "$(SONICS_MANIFEST)" --models $(SONICS_STRESS_MODELS) --ensemble runs/sonics_ensemble/ensemble.json --per-class $(SONICS_STRESS_PER_CLASS) --workers $(SONICS_JOBS)
+sonics-stress:
+	$(PY) -m music_detection.shared.evaluation.stress_test $(SONICS_STRESS_FLAGS) --preprocess sonics --out runs/stress_pipeline
+
+sonics-stress-raw:
+	$(PY) -m music_detection.shared.evaluation.stress_test $(SONICS_STRESS_FLAGS) --preprocess none --out runs/stress_raw
+
+sonics-stress-full:
+	$(PY) -m music_detection.shared.evaluation.stress_test $(SONICS_STRESS_FLAGS) --preprocess sonics --suite full --out runs/stress_pipeline_full
+
+# Score your own files with the SONICS models (canonical preprocessing): make sonics-predict AUDIO="a.mp3 b.wav"
+AUDIO ?=
+sonics-predict:
+	$(PY) -m music_detection.cli predict --model runs/sonics_modern/resnet18.pt --model-type modern --preprocess sonics --detailed --audio $(AUDIO)
+	$(PY) -m music_detection.cli predict --model runs/sonics_classical/svm.joblib --model-type classical --preprocess sonics --detailed --audio $(AUDIO)
 
 extract-m6:
 	tar -xzf "$(M6_ARCHIVE)" -C data

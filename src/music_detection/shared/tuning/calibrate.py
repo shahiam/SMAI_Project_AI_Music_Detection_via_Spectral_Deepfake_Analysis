@@ -10,7 +10,7 @@ import torch
 from ..data.manifest import load_manifest
 from ..evaluation.track_level import aggregate_clip_probabilities, build_window_index
 from ..features.spectral import SAMPLE_RATE
-from ..training.classical import _window_features
+from ..training.classical import _window_features, model_feature_options
 from ..training.modern import build_model, track_probabilities
 from .thresholds import tune_threshold
 
@@ -35,7 +35,8 @@ def calibrate_svm_threshold(
     duration = float(getattr(model, "window_duration_", 5.0))
 
     windows = build_window_index(frame, duration, duration)
-    window_probs = model.predict_proba(_window_features(windows, sample_rate, duration, -1))[:, 1]
+    window_probs = model.predict_proba(
+        _window_features(windows, sample_rate, duration, -1, **model_feature_options(model)))[:, 1]
     probs = aggregate_clip_probabilities(windows, window_probs, len(frame))
     tuning = tune_threshold(frame["label"].to_numpy(), probs, criterion=criterion, target_fpr=target_fpr)
     model.threshold_ = float(tuning["optimal_threshold"])

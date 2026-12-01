@@ -36,7 +36,8 @@ if not st.runtime.exists():
 #                 6.9 kHz low-pass), exactly like the training clips.
 #   bandlimited - 16 kHz M6 models (plain resampling, no MP3 step - that is how they were trained)
 #   legacy      - original 44.1 kHz M6 models with the hand-set cutoffs
-#   esoteric    - placeholder for the planned 48 kHz + lyrics model (not trained yet)
+#   esoteric    - 48 kHz models: Muse (Suno v5) AI vs SONICS human songs. Uploads are brought into the
+#                 esoteric clip format first (mono, 48 kHz, 128 kbps MP3, 16 kHz low-pass)
 PROFILES = {
     "legacy": {
         "label": "M6 legacy (44.1 kHz)",
@@ -66,9 +67,9 @@ PROFILES = {
         "ensemble": "runs/sonics_ensemble/ensemble.json",
     },
     "esoteric": {
-        "label": "Esoteric (48 kHz + lyrics, planned)",
-        "preprocess": "none",
-        "modern": ["runs/esoteric_modern/model.pt"],
+        "label": "Esoteric 48 kHz (Suno v5 vs human songs)",
+        "preprocess": "esoteric",
+        "modern": ["runs/esoteric_modern/resnet18.pt"],
         "classical": ["runs/esoteric_classical/svm.joblib"],
         "modern_threshold": None,
         "classical_threshold": None,
@@ -249,9 +250,7 @@ with left:
     )
     PROFILE = PROFILES[ACTIVE_PROFILE]
     missing = [kind for kind in ("modern", "classical") if not first_existing(kind).is_file()]
-    if ACTIVE_PROFILE == "esoteric":
-        st.info("The esoteric model (48 kHz + lyrics) is planned but not trained yet.")
-    elif missing:
+    if missing:
         st.warning(f"No trained {' / '.join(missing)} model found for this family ({', '.join(str(first_existing(k)) for k in missing)}).")
 
     selected_model = st.radio(
@@ -261,8 +260,10 @@ with left:
         help="Hybrid Ensemble averages the ResNet-18 and SVM probabilities with a weight and cutoff fitted on validation.",
     )
 
-    preprocess_note = ("Canonical SONICS format (mono · 16 kHz · 37 kbps MP3 · 6.9 kHz low-pass)"
-                       if PROFILE["preprocess"] == "sonics" else "Plain resampling to the model's rate")
+    preprocess_note = {
+        "sonics": "Canonical SONICS format (mono · 16 kHz · 37 kbps MP3 · 6.9 kHz low-pass)",
+        "esoteric": "Esoteric 48 kHz format (mono · 48 kHz · 128 kbps MP3 · 16 kHz low-pass)",
+    }.get(PROFILE["preprocess"], "Plain resampling to the model's rate")
     st.markdown(
         '<div style="font-size: .78rem; color: var(--muted); margin-top: .4rem; margin-bottom: 1.1rem;">'
         f'⚡ <b style="color: var(--cyan);">Auto-applied</b>: {preprocess_note} · 5 s windows · quiet windows '

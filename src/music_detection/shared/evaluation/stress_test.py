@@ -41,7 +41,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_auc_score
 
-from ..data.canonical import load_track
+from ..data.canonical import PRESETS, load_track
 from ..data.manifest import load_manifest
 from ..output.predict import make_scorer, score_track
 
@@ -71,87 +71,95 @@ def _noise(snr_db: float, signal_db: float = -20.0) -> str:
     return f"aeval=val(0)+{amplitude:.6f}*(random(0)*2-1):c=same"
 
 
-def _pitch(semitones: float) -> str:
+def _pitch(semitones: float, sr: int = SR) -> str:
     ratio = 2 ** (semitones / 12)
-    return f"asetrate={SR * ratio:.0f},aresample={SR},atempo={1 / ratio:.6f}"
+    return f"asetrate={sr * ratio:.0f},aresample={sr},atempo={1 / ratio:.6f}"
 
 
-CORE = [
-    Condition("original", "format", note="test clip as stored"),
-    # ---- formats: same audio, different container / codec / rate (what real uploads look like)
-    Condition("wav_44k", "format", steps=[_enc(["-ar", "44100", *PCM16], "wav")], note="16-bit WAV, 44.1 kHz"),
-    Condition("flac_48k_24bit", "format", steps=[_enc(["-ar", "48000", "-c:a", "flac", "-sample_fmt", "s32"], "flac")]),
-    Condition("mp3_320_44k", "format", steps=[_enc(["-ar", "44100", "-c:a", "libmp3lame", "-b:a", "320k"], "mp3")]),
-    Condition("mp3_128_44k", "format", steps=[_enc(["-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k"], "mp3")]),
-    Condition("mp3_64_44k", "format", steps=[_enc(["-ar", "44100", "-c:a", "libmp3lame", "-b:a", "64k"], "mp3")]),
-    Condition("aac_256_44k", "format", steps=[_enc(["-ar", "44100", "-c:a", "aac", "-b:a", "256k"], "m4a")]),
-    Condition("aac_128_44k", "format", steps=[_enc(["-ar", "44100", "-c:a", "aac", "-b:a", "128k"], "m4a")]),
-    Condition("opus_128_48k", "format", steps=[_enc(["-ar", "48000", "-c:a", "libopus", "-b:a", "128k"], "opus")]),
-    Condition("opus_64_48k", "format", steps=[_enc(["-ar", "48000", "-c:a", "libopus", "-b:a", "64k"], "opus")]),
-    Condition("vorbis_q5_44k", "format", steps=[_enc(["-ar", "44100", "-c:a", "libvorbis", "-q:a", "5"], "ogg")]),
-    Condition("stereo_wav_44k", "format", steps=[_enc(["-ac", "2", "-ar", "44100", *PCM16], "wav",
-                                                      "pan=stereo|c0=c0|c1=c0")], note="dual-mono stereo"),
-    Condition("aac128_then_mp3_128", "format", steps=[
-        _enc(["-ar", "44100", "-c:a", "aac", "-b:a", "128k"], "m4a"),
-        _enc(["-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k"], "mp3")], note="re-encoded twice"),
-    # ---- degradations
-    Condition("gain_minus20db", "degradation", steps=[_enc(F32, "wav", "volume=-20dB")], note="volume must not matter"),
-    Condition("clipping_plus12db", "degradation", steps=[_enc(PCM16, "wav", "volume=12dB")], note="hard clipping"),
-    Condition("noise_snr30", "degradation", steps=[_enc(F32, "wav", _noise(30))]),
-    Condition("noise_snr20", "degradation", steps=[_enc(F32, "wav", _noise(20))]),
-    Condition("lowpass_4k", "degradation", steps=[_enc(F32, "wav", f"aresample=8000,aresample={SR}")]),
-    Condition("highpass_300", "degradation", steps=[_enc(F32, "wav", "highpass=f=300,highpass=f=300")]),
-    Condition("pitch_up_1st", "degradation", steps=[_enc(F32, "wav", _pitch(1))]),
-    Condition("speed_105", "degradation", steps=[_enc(F32, "wav", f"asetrate={SR * 1.05:.0f},aresample={SR}")],
-              note="5% faster, pitch up (like a sped-up edit)"),
-    Condition("reverb", "degradation", steps=[_enc(F32, "wav", "aecho=0.8:0.6:50|90:0.35|0.25")]),
-    Condition("compression", "degradation", steps=[_enc(F32, "wav",
-                                                        "acompressor=threshold=0.05:ratio=6:attack=5:release=60:makeup=4")]),
-    Condition("fade_in_out_2s", "degradation", steps=[_enc(F32, "wav", f"afade=t=in:d=2,afade=t=out:st={CLIP_SECONDS - 2}:d=2")]),
-    Condition("silence_pad_5s", "degradation", steps=[_enc(F32, "wav", "adelay=5s:all=1,apad=pad_dur=5")],
-              note="5 s of silence before and after: tests quiet-window skipping"),
-    Condition("crop_3s", "degradation", steps=[_enc(F32, "wav", "atrim=0:3")], note="shorter than one window"),
-    # ---- shortcut probes (only the named class is changed)
-    Condition("ai_youtube_opus_history", "probe", target="ai",
-              steps=[_enc(["-ac", "2", "-ar", "48000", "-c:a", "libopus", "-b:a", "128k"], "opus")],
-              note="AI clips get the Opus history every human clip has"),
-    Condition("human_extra_mp3_37k", "probe", target="human",
-              steps=[_enc(["-ar", str(SR), "-c:a", "libmp3lame", "-b:a", "37k", "-abr", "1"], "mp3")]),
-    Condition("ai_presence_plus2db", "probe", target="ai",
-              steps=[_enc(F32, "wav", "equalizer=f=3500:t=h:width=2500:g=2")],
-              note="removes the AI clips' 2-3 dB dip at 2.5-5 kHz"),
-    Condition("human_presence_minus2db", "probe", target="human",
-              steps=[_enc(F32, "wav", "equalizer=f=3500:t=h:width=2500:g=-2")]),
-]
+def build_conditions(SR: int = 16000, CODEC_KBPS: int = 37) -> tuple[list[Condition], list[Condition]]:
+    """Core and extra conditions for clips at sample rate SR (16 kHz SONICS, 48 kHz esoteric)."""
+    CORE = [
+        Condition("original", "format", note="test clip as stored"),
+        # ---- formats: same audio, different container / codec / rate (what real uploads look like)
+        Condition("wav_44k", "format", steps=[_enc(["-ar", "44100", *PCM16], "wav")], note="16-bit WAV, 44.1 kHz"),
+        Condition("flac_48k_24bit", "format", steps=[_enc(["-ar", "48000", "-c:a", "flac", "-sample_fmt", "s32"], "flac")]),
+        Condition("mp3_320_44k", "format", steps=[_enc(["-ar", "44100", "-c:a", "libmp3lame", "-b:a", "320k"], "mp3")]),
+        Condition("mp3_128_44k", "format", steps=[_enc(["-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k"], "mp3")]),
+        Condition("mp3_64_44k", "format", steps=[_enc(["-ar", "44100", "-c:a", "libmp3lame", "-b:a", "64k"], "mp3")]),
+        Condition("aac_256_44k", "format", steps=[_enc(["-ar", "44100", "-c:a", "aac", "-b:a", "256k"], "m4a")]),
+        Condition("aac_128_44k", "format", steps=[_enc(["-ar", "44100", "-c:a", "aac", "-b:a", "128k"], "m4a")]),
+        Condition("opus_128_48k", "format", steps=[_enc(["-ar", "48000", "-c:a", "libopus", "-b:a", "128k"], "opus")]),
+        Condition("opus_64_48k", "format", steps=[_enc(["-ar", "48000", "-c:a", "libopus", "-b:a", "64k"], "opus")]),
+        Condition("vorbis_q5_44k", "format", steps=[_enc(["-ar", "44100", "-c:a", "libvorbis", "-q:a", "5"], "ogg")]),
+        Condition("stereo_wav_44k", "format", steps=[_enc(["-ac", "2", "-ar", "44100", *PCM16], "wav",
+                                                          "pan=stereo|c0=c0|c1=c0")], note="dual-mono stereo"),
+        Condition("aac128_then_mp3_128", "format", steps=[
+            _enc(["-ar", "44100", "-c:a", "aac", "-b:a", "128k"], "m4a"),
+            _enc(["-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k"], "mp3")], note="re-encoded twice"),
+        # ---- degradations
+        Condition("gain_minus20db", "degradation", steps=[_enc(F32, "wav", "volume=-20dB")], note="volume must not matter"),
+        Condition("clipping_plus12db", "degradation", steps=[_enc(PCM16, "wav", "volume=12dB")], note="hard clipping"),
+        Condition("noise_snr30", "degradation", steps=[_enc(F32, "wav", _noise(30))]),
+        Condition("noise_snr20", "degradation", steps=[_enc(F32, "wav", _noise(20))]),
+        Condition("lowpass_4k", "degradation", steps=[_enc(F32, "wav", f"aresample=8000,aresample={SR}")]),
+        Condition("highpass_300", "degradation", steps=[_enc(F32, "wav", "highpass=f=300,highpass=f=300")]),
+        Condition("pitch_up_1st", "degradation", steps=[_enc(F32, "wav", _pitch(1, SR))]),
+        Condition("speed_105", "degradation", steps=[_enc(F32, "wav", f"asetrate={SR * 1.05:.0f},aresample={SR}")],
+                  note="5% faster, pitch up (like a sped-up edit)"),
+        Condition("reverb", "degradation", steps=[_enc(F32, "wav", "aecho=0.8:0.6:50|90:0.35|0.25")]),
+        Condition("compression", "degradation", steps=[_enc(F32, "wav",
+                                                            "acompressor=threshold=0.05:ratio=6:attack=5:release=60:makeup=4")]),
+        Condition("fade_in_out_2s", "degradation", steps=[_enc(F32, "wav", f"afade=t=in:d=2,afade=t=out:st={CLIP_SECONDS - 2}:d=2")]),
+        Condition("silence_pad_5s", "degradation", steps=[_enc(F32, "wav", "adelay=5s:all=1,apad=pad_dur=5")],
+                  note="5 s of silence before and after: tests quiet-window skipping"),
+        Condition("crop_3s", "degradation", steps=[_enc(F32, "wav", "atrim=0:3")], note="shorter than one window"),
+        # ---- shortcut probes (only the named class is changed)
+        Condition("ai_youtube_opus_history", "probe", target="ai",
+                  steps=[_enc(["-ac", "2", "-ar", "48000", "-c:a", "libopus", "-b:a", "128k"], "opus")],
+                  note="AI clips get the Opus history every human clip has"),
+        Condition(f"human_extra_mp3_{CODEC_KBPS}k", "probe", target="human",
+                  steps=[_enc(["-ar", str(SR), "-c:a", "libmp3lame", "-b:a", f"{CODEC_KBPS}k", "-abr", "1"], "mp3")]),
+        Condition("ai_presence_plus2db", "probe", target="ai",
+                  steps=[_enc(F32, "wav", "equalizer=f=3500:t=h:width=2500:g=2")],
+                  note="removes the AI clips' 2-3 dB dip at 2.5-5 kHz"),
+        Condition("human_presence_minus2db", "probe", target="human",
+                  steps=[_enc(F32, "wav", "equalizer=f=3500:t=h:width=2500:g=-2")]),
+    ]
 
-FULL_EXTRA = [
-    Condition("mp3_32_22k", "format", steps=[_enc(["-ar", "22050", "-c:a", "libmp3lame", "-b:a", "32k"], "mp3")]),
-    Condition("aac_64_44k", "format", steps=[_enc(["-ar", "44100", "-c:a", "aac", "-b:a", "64k"], "m4a")]),
-    Condition("opus_32_mono", "format", steps=[_enc(["-ar", "48000", "-c:a", "libopus", "-b:a", "32k"], "opus")]),
-    Condition("double_mp3_128", "format", steps=[
-        _enc(["-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k"], "mp3"),
-        _enc(["-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k"], "mp3")]),
-    Condition("resample_8k", "degradation", steps=[_enc(["-ar", "8000", *PCM16], "wav")], note="telephone bandwidth"),
-    Condition("lowpass_3k", "degradation", steps=[_enc(F32, "wav", f"aresample=6000,aresample={SR}")]),
-    Condition("lowpass_5k", "degradation", steps=[_enc(F32, "wav", f"aresample=10000,aresample={SR}")]),
-    Condition("lowpass_6k", "degradation", steps=[_enc(F32, "wav", f"aresample=12000,aresample={SR}")]),
-    Condition("highpass_1k", "degradation", steps=[_enc(F32, "wav", "highpass=f=1000,highpass=f=1000")]),
-    Condition("highpass_2k", "degradation", steps=[_enc(F32, "wav", "highpass=f=2000,highpass=f=2000")]),
-    Condition("pitch_down_1st", "degradation", steps=[_enc(F32, "wav", _pitch(-1))]),
-    Condition("pitch_up_2st", "degradation", steps=[_enc(F32, "wav", _pitch(2))]),
-    Condition("speed_95", "degradation", steps=[_enc(F32, "wav", f"asetrate={SR * 0.95:.0f},aresample={SR}")]),
-    Condition("noise_snr10", "degradation", steps=[_enc(F32, "wav", _noise(10))]),
-    Condition("gain_minus40db", "degradation", steps=[_enc(F32, "wav", "volume=-40dB")]),
-    Condition("reversed", "degradation", steps=[_enc(F32, "wav", "areverse")]),
-    Condition("trim_edges_0p5", "degradation", steps=[_enc(F32, "wav", f"atrim=0.5:{CLIP_SECONDS - 0.5}")]),
-] + [
-    Condition(f"band_{hz}hz_minus6db", "occlusion", steps=[_enc(F32, "wav", f"equalizer=f={hz}:t=o:width=0.7:g=-6")])
-    for hz in (100, 200, 400, 700, 1000, 1500, 2000, 3000, 4000, 5000, 6000, 6700)
-]
+    FULL_EXTRA = [
+        Condition("mp3_32_22k", "format", steps=[_enc(["-ar", "22050", "-c:a", "libmp3lame", "-b:a", "32k"], "mp3")]),
+        Condition("aac_64_44k", "format", steps=[_enc(["-ar", "44100", "-c:a", "aac", "-b:a", "64k"], "m4a")]),
+        Condition("opus_32_mono", "format", steps=[_enc(["-ar", "48000", "-c:a", "libopus", "-b:a", "32k"], "opus")]),
+        Condition("double_mp3_128", "format", steps=[
+            _enc(["-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k"], "mp3"),
+            _enc(["-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k"], "mp3")]),
+        Condition("resample_8k", "degradation", steps=[_enc(["-ar", "8000", *PCM16], "wav")], note="telephone bandwidth"),
+        Condition("lowpass_3k", "degradation", steps=[_enc(F32, "wav", f"aresample=6000,aresample={SR}")]),
+        Condition("lowpass_5k", "degradation", steps=[_enc(F32, "wav", f"aresample=10000,aresample={SR}")]),
+        Condition("lowpass_6k", "degradation", steps=[_enc(F32, "wav", f"aresample=12000,aresample={SR}")]),
+        Condition("highpass_1k", "degradation", steps=[_enc(F32, "wav", "highpass=f=1000,highpass=f=1000")]),
+        Condition("highpass_2k", "degradation", steps=[_enc(F32, "wav", "highpass=f=2000,highpass=f=2000")]),
+        Condition("pitch_down_1st", "degradation", steps=[_enc(F32, "wav", _pitch(-1, SR))]),
+        Condition("pitch_up_2st", "degradation", steps=[_enc(F32, "wav", _pitch(2, SR))]),
+        Condition("speed_95", "degradation", steps=[_enc(F32, "wav", f"asetrate={SR * 0.95:.0f},aresample={SR}")]),
+        Condition("noise_snr10", "degradation", steps=[_enc(F32, "wav", _noise(10))]),
+        Condition("gain_minus40db", "degradation", steps=[_enc(F32, "wav", "volume=-40dB")]),
+        Condition("reversed", "degradation", steps=[_enc(F32, "wav", "areverse")]),
+        Condition("trim_edges_0p5", "degradation", steps=[_enc(F32, "wav", f"atrim=0.5:{CLIP_SECONDS - 0.5}")]),
+    ] + [
+        Condition(f"band_{hz}hz_minus6db", "occlusion", steps=[_enc(F32, "wav", f"equalizer=f={hz}:t=o:width=0.7:g=-6")])
+        for hz in (100, 200, 400, 700, 1000, 1500, 2000, 3000, 4000, 5000, 6000, 6700)
+    ]
+    if SR > 16000:  # 48 kHz clips: does the model need the band above 8 / 12 kHz?
+        at = next(i for i, c in enumerate(CORE) if c.name == "lowpass_4k")
+        CORE[at:at] = [Condition("lowpass_12k", "degradation", steps=[_enc(F32, "wav", f"aresample=24000,aresample={SR}")]),
+                       Condition("lowpass_8k", "degradation", steps=[_enc(F32, "wav", f"aresample=16000,aresample={SR}")])]
+    return CORE, FULL_EXTRA
 
 
-def conditions_for(suite: str) -> list[Condition]:
-    return CORE + (FULL_EXTRA if suite == "full" else [])
+def conditions_for(suite: str, sr: int = 16000, codec_kbps: int = 37) -> list[Condition]:
+    core, extra = build_conditions(sr, codec_kbps)
+    return core + (extra if suite == "full" else [])
 
 
 # ----------------------------------------------------------------------------- transform stage
@@ -383,8 +391,8 @@ def main() -> None:
                         help="e.g. cnn=runs/sonics_modern/resnet18.pt svm=runs/sonics_classical/svm.joblib")
     parser.add_argument("--ensemble", help="ensemble.json; adds an 'ensemble' model blending --ensemble-models")
     parser.add_argument("--ensemble-models", nargs=2, default=["cnn", "svm"], metavar=("MODERN", "CLASSICAL"))
-    parser.add_argument("--preprocess", choices=["sonics", "none"], default="sonics",
-                        help="sonics = canonical SONICS format first, as the dashboard does (default)")
+    parser.add_argument("--preprocess", choices=["sonics", "esoteric", "none"], default="sonics",
+                        help="sonics / esoteric = that model's canonical format first, as the dashboard does")
     parser.add_argument("--suite", choices=["core", "full"], default="core")
     parser.add_argument("--conditions", nargs="+", help="Run only these conditions (plus original)")
     parser.add_argument("--split", default="test")
@@ -400,16 +408,21 @@ def main() -> None:
         raise SystemExit("ffmpeg not found on PATH")
     args.out.mkdir(parents=True, exist_ok=True)
     model_paths = dict(item.split("=", 1) for item in args.models)
-    conditions = conditions_for(args.suite)
+    frame = load_manifest(args.manifest)
+    import soundfile as sf
+
+    clip_sr = int(sf.info(frame["path"].iloc[0]).samplerate)  # 16 kHz SONICS clips, 48 kHz esoteric clips
+    codec_kbps = PRESETS[args.preprocess][1] if args.preprocess in PRESETS else (128 if clip_sr > 16000 else 37)
+    conditions = conditions_for(args.suite, clip_sr, codec_kbps)
+    all_conditions = conditions_for("full", clip_sr, codec_kbps)
     if args.conditions:
         wanted = set(args.conditions) | {"original"}
-        unknown = wanted - {c.name for c in conditions_for("full")}
+        unknown = wanted - {c.name for c in all_conditions}
         if unknown:
             raise SystemExit(f"Unknown conditions: {sorted(unknown)}")
-        conditions = [c for c in conditions_for("full") if c.name in wanted]
+        conditions = [c for c in all_conditions if c.name in wanted]
     per_clip_path = args.out / "per_clip.csv"
 
-    frame = load_manifest(args.manifest)
     frame = frame[frame["split"] == args.split]
     n = min(args.per_class, int(frame["label"].value_counts().min()))
     frame = frame.groupby("label").sample(n=n, random_state=args.seed).reset_index(drop=True)
@@ -495,7 +508,7 @@ def main() -> None:
             thresholds[name] = make_scorer(path).threshold
     if ensemble is not None:
         thresholds["ensemble"] = float(ensemble["threshold"])
-    summary = summarise(done, thresholds, conditions_for("full"))
+    summary = summarise(done, thresholds, all_conditions)
     summary.to_csv(args.out / "summary.csv", index=False)
     meta = {"n_clips": int(len(frame)), "per_class": int(n), "preprocess": args.preprocess, "suite": args.suite,
             "models": model_paths, "ensemble": args.ensemble}

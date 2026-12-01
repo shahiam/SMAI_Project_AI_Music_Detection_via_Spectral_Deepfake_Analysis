@@ -109,7 +109,7 @@ def main() -> None:
     predict.add_argument("--aggregation", choices=["mean", "median", "max"], default="mean")
     predict.add_argument("--threshold", type=float, default=None)
     predict.add_argument("--detailed", action="store_true")
-    predict.add_argument("--preprocess", choices=["none", "sonics"], default="none",
+    predict.add_argument("--preprocess", choices=["none", "sonics", "esoteric"], default="none",
                          help="sonics = canonical SONICS clip format first (use for models trained on SONICS)")
     predict.add_argument("--skip-quiet-db", type=float, default=20.0,
                          help="Skip windows this many dB below the loudest window (negative = keep all)")

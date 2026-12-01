@@ -38,3 +38,6 @@ data/sonics_*_report.csv
 results_for_soham*/
 results_for_soham*.zip
 send_to_soham.zip
+
+# esoteric 48 kHz manifest (machine-specific paths)
+data/esoteric_manifest.csv

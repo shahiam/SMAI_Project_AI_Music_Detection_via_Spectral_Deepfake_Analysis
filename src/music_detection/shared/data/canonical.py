@@ -33,6 +33,13 @@ MP3_KBPS = 37
 LOWPASS_HZ = 6_900.0
 FILTER_TAPS = 255  # odd -> symmetric FIR, zero delay with mode="same"
 
+# Preprocessing presets: (sample rate, MP3 kbps, low-pass Hz). "sonics" = the 16 kHz SONICS clip format;
+# "esoteric" = the 48 kHz format of the esoteric model's clips (esoteric/prepare_clips.py), same chain.
+PRESETS = {
+    "sonics": (SAMPLE_RATE, MP3_KBPS, LOWPASS_HZ),
+    "esoteric": (48_000, 128, 16_000.0),
+}
+
 
 def fir_lowpass(y: np.ndarray, sr: int, cutoff: float = LOWPASS_HZ) -> np.ndarray:
     """Steep linear-phase low-pass used for the SONICS clips (shared with trim_clips)."""
@@ -94,11 +101,14 @@ def canonicalise_file(src: str | Path, dst: str | Path, sample_rate: int = SAMPL
 
 
 def load_track(path: str | Path, sample_rate: int, preprocess: str = "none") -> np.ndarray:
-    """Load a whole track for inference. preprocess='sonics' applies the canonical chain."""
-    if preprocess == "sonics":
-        return canonical_audio(path, sample_rate)
+    """Load a whole track for inference. 'sonics' / 'esoteric' apply that preset's canonical chain."""
+    if preprocess in PRESETS:
+        rate, kbps, lowpass = PRESETS[preprocess]
+        if rate != sample_rate:
+            raise ValueError(f"preprocess '{preprocess}' produces {rate} Hz but the model expects {sample_rate} Hz")
+        return canonical_audio(path, rate, kbps, lowpass)
     if preprocess != "none":
-        raise ValueError(f"unknown preprocess '{preprocess}' (use 'sonics' or 'none')")
+        raise ValueError(f"unknown preprocess '{preprocess}' (use {sorted(PRESETS)} or 'none')")
     from .audio import load_full_audio
 
     audio, _ = load_full_audio(path, sample_rate)

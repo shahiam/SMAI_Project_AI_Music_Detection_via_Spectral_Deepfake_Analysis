@@ -32,9 +32,19 @@ from ..data.manifest import load_manifest
 
 BANDS_HZ = [(0, 250), (250, 1000), (1000, 2000), (2000, 4000), (4000, 6000), (6000, 7000),
             (7000, 7500), (7500, 7800), (7800, 8000)]
+# Extra bands for 48 kHz clips (esoteric model, low-passed at 16 kHz): what happens above 8 kHz?
+BANDS_HZ_HIGH = [(8000, 10000), (10000, 12000), (12000, 14000), (14000, 15500), (15500, 16500), (16500, 20000),
+                 (20000, 24000)]
 FLOOR_BANDS_HZ = [(0, 500), (500, 1500), (1500, 3000), (3000, 4500), (4500, 6000), (6000, 6800)]
-# MPEG-2 Layer III (16 kHz) long-block scale-factor band edges, in MDCT lines of 576 (13.9 Hz each).
+FLOOR_BANDS_HZ_HIGH = [(6800, 10000), (10000, 13000), (13000, 15500)]
+# MP3 long-block scale-factor band edges in MDCT lines of 576: MPEG-2 at 16 kHz (13.9 Hz per line) and
+# MPEG-1 at 48 kHz (41.7 Hz per line).
 SFB_EDGES_16K = [6, 12, 18, 24, 30, 36, 44, 54, 66, 80, 96, 116, 140, 168, 200, 238, 284, 336, 396, 464]
+SFB_EDGES_48K = [4, 8, 12, 16, 20, 24, 30, 36, 42, 50, 60, 72, 88, 106, 128, 156, 190, 230, 276, 330, 384]
+
+
+def sfb_edges(sr: int) -> list[int]:
+    return SFB_EDGES_48K if sr > 24000 else SFB_EDGES_16K
 # Which statistics describe what. "content" = the music itself (tempo, onsets, ...), not processing.
 KIND = {
     "level": {"rms_db", "peak_db", "crest_db", "clip_ratio", "win_level_diff_db", "frame_rms_std_db"},
@@ -87,7 +97,7 @@ def clip_features(path: str) -> dict | None:
     }
     for q in (0.85, 0.95, 0.99, 0.999):
         feats[f"rolloff_{q}"] = float(freqs[min(np.searchsorted(cumulative, q), len(freqs) - 1)])
-    for lo, hi in BANDS_HZ:
+    for lo, hi in BANDS_HZ + (BANDS_HZ_HIGH if sr > 16000 else []):
         band = (freqs >= lo) & (freqs < hi)
         feats[f"band_{lo}_{hi}_db"] = float(10 * np.log10(mean_spec[band].sum() / total + eps))
     feats["edge_slope_db"] = feats["band_7500_7800_db"] - feats["band_6000_7000_db"]
@@ -112,17 +122,17 @@ def clip_features(path: str) -> dict | None:
     # Codec traces. Noise floor per band: quietest 5% of frames (relative to the clip's mean spectrum level),
     # which depends on how an encoder quantises quiet passages.
     rel = 10 * np.log10(spec / total)
-    for lo, hi in FLOOR_BANDS_HZ:
+    for lo, hi in FLOOR_BANDS_HZ + (FLOOR_BANDS_HZ_HIGH if sr > 16000 else []):
         band = (freqs >= lo) & (freqs < hi)
         feats[f"floor_{lo}_{hi}_db"] = float(np.percentile(10 * np.log10(spec[:, band].sum(axis=1) / total + eps), 5))
     # Share of time-frequency cells (0-6.5 kHz) zeroed by MP3 quantisation: a proxy for the bitrate.
-    usable = freqs < 6500
+    usable = freqs < (6500 if sr <= 16000 else 15000)
     feats["tf_hole_ratio"] = float(np.mean(rel[:, usable] < rel[:, usable].max() - 90))
     # Energy jumps at the MP3 scale-factor band edges vs. elsewhere (encoder structure).
     fine = np.abs(np.fft.rfft(y[: (n // 1152) * 1152].reshape(-1, 1152) * np.hanning(1152), axis=1)) ** 2
     fine_db = 10 * np.log10(fine.mean(axis=0) + eps)[:576]
     jumps = np.abs(np.diff(fine_db))
-    at_edges = jumps[[e - 1 for e in SFB_EDGES_16K if e - 1 < len(jumps)]]
+    at_edges = jumps[[e - 1 for e in sfb_edges(sr) if e - 1 < len(jumps)]]
     feats["sfb_edge_jump_db"] = float(np.mean(at_edges) - np.median(jumps))
     # Content descriptors (the music, not the processing) - reported separately.
     log_spec = np.log(spec + eps)
@@ -143,6 +153,7 @@ def clip_features(path: str) -> dict | None:
     out["_log_spectrum"] = 10 * np.log10(mean_spec / total)
     out["_freqs"] = freqs
     out["_fine_spectrum"] = fine_db - fine_db.mean()
+    out["_sr"] = sr
     return out
 
 
@@ -186,6 +197,9 @@ def main() -> None:
     keep = [i for i, r in enumerate(rows) if r is not None]
     spectra = np.vstack([rows[i].pop("_log_spectrum") for i in keep])
     fine_spectra = np.vstack([rows[i].pop("_fine_spectrum") for i in keep])
+    clip_sr = int(rows[keep[0]].pop("_sr"))
+    for i in keep:
+        rows[i].pop("_sr", None)
     freqs = rows[keep[0]].pop("_freqs")
     for i in keep:
         rows[i].pop("_freqs", None)
@@ -297,17 +311,17 @@ def main() -> None:
     # encoder structure (e.g. scale-factor band edges) rather than musical content.
     from scipy.ndimage import median_filter
 
-    fine_freqs = np.arange(fine_spectra.shape[1]) * (8000 / 576)
+    fine_freqs = np.arange(fine_spectra.shape[1]) * (clip_sr / 1152)
     fine_diff = fine_spectra[labels == 1].mean(axis=0) - fine_spectra[labels == 0].mean(axis=0)
     ripple = fine_diff - median_filter(fine_diff, size=11, mode="nearest")
-    usable = fine_freqs < 6600
+    usable = fine_freqs < (6600 if clip_sr <= 16000 else 15500)
     top_ripple = np.argsort(-np.abs(np.where(usable, ripple, 0)))[:8]
     fig, axes = plt.subplots(2, 1, figsize=(10, 5.5), sharex=True)
     axes[0].plot(fine_freqs, fine_diff, lw=0.8, color="k")
     axes[0].set_ylabel("AI minus human (dB)")
     axes[1].plot(fine_freqs, ripple, lw=0.8, color="#b3261e")
-    for edge in SFB_EDGES_16K:
-        axes[1].axvline(edge * 8000 / 576, color="grey", lw=0.3)
+    for edge in sfb_edges(clip_sr):
+        axes[1].axvline(edge * clip_sr / 1152, color="grey", lw=0.3)
     axes[1].set_ylabel("narrow ripple (dB)")
     axes[1].set_xlabel("frequency (Hz); grey lines = MP3 scale-factor band edges")
     fig.suptitle("Fine spectrum difference and its narrow ripple (should be flat noise)")

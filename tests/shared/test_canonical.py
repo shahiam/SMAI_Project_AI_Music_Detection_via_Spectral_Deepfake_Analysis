@@ -48,3 +48,19 @@ def test_quiet_window_mask():
     skip = quiet_window_mask([-60.0, -22.0, -20.0, -45.0])
     assert list(skip) == [True, False, False, True]
     assert not quiet_window_mask([-80.0]).any()  # the loudest window is always kept
+
+
+@needs_ffmpeg
+def test_esoteric_preset_is_48k_and_bandlimited_at_16k(tmp_path):
+    from music_detection.shared.data.canonical import load_track
+
+    wav = tmp_path / "x.wav"
+    t = np.arange(48000 * 4) / 48000
+    y = 0.2 * np.random.default_rng(0).standard_normal(t.size)  # white noise up to 24 kHz
+    sf.write(wav, y, 48000)
+    a = load_track(wav, 48000, "esoteric")
+    assert abs(len(a) / 48000 - 4.0) < 0.05
+    spectrum = np.abs(np.fft.rfft(a)) ** 2
+    freqs = np.fft.rfftfreq(len(a), 1 / 48000)
+    assert 10 * np.log10(spectrum[freqs > 16800].sum() / spectrum.sum()) < -50
+    assert 10 * np.log10(spectrum[(freqs > 10000) & (freqs < 15000)].sum() / spectrum.sum()) > -20

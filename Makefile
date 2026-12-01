@@ -48,7 +48,7 @@ SONICS_YT_EXTRA ?=
 YTDLP_PY ?= $(PY)
 SONICS_PREP := $(PY) -m music_detection.sonics.preprocessing
 
-.PHONY: help venv install test demo classical modern extract-m6 m6-manifest m6-classical m6-modern m6-train m6-bl-classical m6-bl-modern m6-bl-ensemble m6-bl sr-baseline sonics-plan sonics-fakes sonics-reals sonics-status sonics-genres sonics-audit sonics-profile sonics-clips sonics-profile-clips sonics-sr-baseline sonics-classical sonics-modern sonics-ensemble sonics-train sonics-leakage sonics-relevel sonics-trim sonics-shortcuts sonics-shortcuts-nolevel sonics-robustness sonics-breakdown sonics-crossdataset sonics-classical-nomfcc0 sonics-retune-cnn sonics-importance sonics-stress sonics-stress-raw sonics-stress-full sonics-predict muse-eval muse-genres muse-census train dashboard dashboard-sonics all clean
+.PHONY: help venv install test demo classical modern extract-m6 m6-manifest m6-classical m6-modern m6-train m6-bl-classical m6-bl-modern m6-bl-ensemble m6-bl sr-baseline sonics-plan sonics-fakes sonics-reals sonics-status sonics-genres sonics-audit sonics-profile sonics-clips sonics-profile-clips sonics-sr-baseline sonics-classical sonics-modern sonics-ensemble sonics-train sonics-leakage sonics-relevel sonics-trim sonics-shortcuts sonics-shortcuts-nolevel sonics-robustness sonics-breakdown sonics-crossdataset sonics-classical-nomfcc0 sonics-retune-cnn sonics-importance sonics-stress sonics-stress-raw sonics-stress-full sonics-predict muse-eval muse-genres muse-census eso-pack-humans eso-profile eso-plan eso-clips eso-shortcuts eso-classical eso-modern eso-ensemble eso-breakdown eso-stress dashboard-esoteric train dashboard dashboard-sonics all clean
 
 help:
 	@echo "Sarcospectus project commands:"
@@ -89,6 +89,10 @@ help:
 	@echo "  make muse-eval          Score Muse (Suno v5) songs with the SONICS models (MUSE_ROOT=...)"
 	@echo "  make muse-genres        Genre-tag the Muse songs (same tagger as SONICS)"
 	@echo "  make muse-census        Muse clips per genre vs SONICS humans, 1:1 balancing scenarios"
+	@echo "  make eso-pack-humans    (Mac) collect the 48 kHz SONICS human originals to send"
+	@echo "  make eso-profile / eso-plan / eso-clips  48 kHz esoteric dataset: bandwidth check, plan, build"
+	@echo "  make eso-shortcuts / eso-modern / eso-classical / eso-ensemble / eso-breakdown / eso-stress"
+	@echo "  make dashboard-esoteric Dashboard with the esoteric 48 kHz models"
 	@echo "  make train         Run both demo training branches"
 	@echo "  make dashboard     Launch the Streamlit dashboard"
 	@echo "  make dashboard-sonics  Dashboard with the SONICS models (runs/sonics_*)"
@@ -274,6 +278,50 @@ muse-genres:
 
 muse-census:
 	$(PY) -m music_detection.muse.census --muse-root "$(MUSE_ROOT)" --manifest "$(SONICS_MANIFEST)" --out runs/muse_census
+
+# ---------------- Esoteric: 48 kHz, Muse (Suno v5) AI vs SONICS human (original 48 kHz downloads) ----------------
+ESO_ROOT ?= $(if $(HOME),$(HOME),$(USERPROFILE))/Datasets/Esoteric
+ESO_HUMAN_DIR ?= $(SONICS_ROOT)/real_songs
+ESO_MANIFEST ?= data/esoteric_manifest.csv
+ESO_LOWPASS ?= 16000
+ESO_KBPS ?= 128
+ESO_PER_CLASS ?= 250
+ESO_FLAGS = --sonics-manifest "$(SONICS_MANIFEST)" --human-dir "$(ESO_HUMAN_DIR)" --muse-root "$(MUSE_ROOT)" --out-dir "$(ESO_ROOT)/clips" --manifest-out "$(ESO_MANIFEST)" --lowpass $(ESO_LOWPASS) --mp3-kbps $(ESO_KBPS) --workers $(SONICS_JOBS)
+# Mac only (has the human originals): collect the SONICS human songs the dataset uses, to zip and send
+eso-pack-humans:
+	$(PY) -m music_detection.esoteric.pack_humans --sonics-manifest "$(SONICS_MANIFEST)" --human-dir "$(ESO_HUMAN_DIR)" --out "$(ESO_ROOT)/sonics_human_48k"
+
+eso-profile:
+	$(PY) -m music_detection.esoteric.prepare_clips $(ESO_FLAGS) --profile 100
+
+eso-plan:
+	$(PY) -m music_detection.esoteric.prepare_clips $(ESO_FLAGS) --dry-run
+
+eso-clips:
+	$(PY) -m music_detection.esoteric.prepare_clips $(ESO_FLAGS)
+
+eso-shortcuts:
+	$(PY) -m music_detection.shared.evaluation.shortcut_features --manifest "$(ESO_MANIFEST)" --out runs/esoteric_shortcuts
+
+eso-classical: install
+	$(PY) -m music_detection.cli classical --manifest "$(ESO_MANIFEST)" --output "runs/esoteric_classical" --sample-rate 48000 --threshold-criterion flag_ai
+
+eso-modern: install
+	$(PY) -m music_detection.cli modern --manifest "$(ESO_MANIFEST)" --output "runs/esoteric_modern" --sample-rate 48000 --epochs 12 --augment --audio-augment --threshold-criterion flag_ai
+
+eso-ensemble: install
+	$(PY) -m music_detection.cli ensemble --classical "runs/esoteric_classical" --modern "runs/esoteric_modern" --output "runs/esoteric_ensemble" --criterion flag_ai
+
+eso-breakdown:
+	$(PY) -m music_detection.shared.evaluation.breakdown --run runs/esoteric_modern --manifest "$(ESO_MANIFEST)"
+	$(PY) -m music_detection.shared.evaluation.breakdown --run runs/esoteric_classical --manifest "$(ESO_MANIFEST)"
+
+eso-stress:
+	$(PY) -m music_detection.shared.evaluation.stress_test --manifest "$(ESO_MANIFEST)" --models cnn=runs/esoteric_modern/resnet18.pt svm=runs/esoteric_classical/svm.joblib --ensemble runs/esoteric_ensemble/ensemble.json --per-class $(ESO_PER_CLASS) --workers $(SONICS_JOBS) --preprocess esoteric --out runs/esoteric_stress
+
+dashboard-esoteric: export SARCOSPECTUS_PROFILE := esoteric
+dashboard-esoteric: install
+	$(STREAMLIT) run app.py
 
 extract-m6:
 	tar -xzf "$(M6_ARCHIVE)" -C data

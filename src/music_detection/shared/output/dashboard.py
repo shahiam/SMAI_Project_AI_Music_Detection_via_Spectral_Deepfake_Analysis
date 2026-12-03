@@ -38,6 +38,13 @@ if not st.runtime.exists():
 #   legacy      - original 44.1 kHz M6 models with the hand-set cutoffs
 #   esoteric    - 48 kHz models: Muse (Suno v5) AI vs SONICS human songs. Uploads are brought into the
 #                 esoteric clip format first (mono, 48 kHz, 128 kbps MP3, 16 kHz low-pass)
+def _stored_threshold(metrics_path: str, default: float = 0.5) -> float:
+    try:
+        return float(json.loads(Path(metrics_path).read_text(encoding="utf-8")).get("threshold", default))
+    except (OSError, ValueError):
+        return default
+
+
 PROFILES = {
     "legacy": {
         "label": "M6 legacy (44.1 kHz)",
@@ -66,6 +73,19 @@ PROFILES = {
         "classical_threshold": None,
         "ensemble": "runs/sonics_ensemble/ensemble.json",
     },
+    # SONICS + Muse (Suno v5) CNN, same 16 kHz canonical format as "sonics". It has no SVM of its own:
+    # the SONICS SVM is listed only so ensemble mode runs; it gets weight 0 (as the fitted SONICS
+    # ensemble already gave it), and the cutoff is the CNN's own tuned threshold.
+    "sonics_muse": {
+        "label": "SONICS + Muse (incl. Suno v5) - CNN",
+        "preprocess": "sonics",
+        "modern": ["runs/sonics_muse_modern/resnet18.pt"],
+        "classical": ["runs/sonics_classical/svm.joblib"],
+        "modern_threshold": None,
+        "classical_threshold": None,
+        "ensemble": {"modern_weight": 1.0, "threshold": _stored_threshold("runs/sonics_muse_modern/metrics.json")},
+        "cnn_only": True,
+    },
     "esoteric": {
         "label": "Esoteric 48 kHz (Suno v5 vs human songs)",
         "preprocess": "esoteric",
@@ -76,7 +96,7 @@ PROFILES = {
         "ensemble": "runs/esoteric_ensemble/ensemble.json",
     },
 }
-PROFILE_ORDER = ["sonics", "bandlimited", "legacy", "esoteric"]
+PROFILE_ORDER = ["sonics_muse", "sonics", "bandlimited", "legacy", "esoteric"]
 
 
 def _first_family_with_models() -> str:
@@ -256,13 +276,14 @@ with left:
     selected_model = st.radio(
         "Choose detection architecture",
         ["Hybrid Ensemble (Modern + Classical)", "Modern ResNet-18", "Classical SVM"],
+        index=1 if PROFILE.get("cnn_only") else 0,
         horizontal=True,
         help="Hybrid Ensemble averages the ResNet-18 and SVM probabilities with a weight and cutoff fitted on validation.",
     )
 
     preprocess_note = {
         "sonics": "Canonical SONICS format (mono · 16 kHz · 37 kbps MP3 · 6.9 kHz low-pass)",
-        "esoteric": "Esoteric 48 kHz format (mono · 48 kHz · 128 kbps MP3 · 16 kHz low-pass)",
+        "esoteric": "Esoteric 48 kHz format (mono · 48 kHz · 128 kbps MP3 · 15 kHz low-pass)",
     }.get(PROFILE["preprocess"], "Plain resampling to the model's rate")
     st.markdown(
         '<div style="font-size: .78rem; color: var(--muted); margin-top: .4rem; margin-bottom: 1.1rem;">'

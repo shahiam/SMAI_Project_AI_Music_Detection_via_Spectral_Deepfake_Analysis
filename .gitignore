@@ -41,3 +41,22 @@ send_to_soham.zip
 
 # esoteric 48 kHz manifest (machine-specific paths)
 data/esoteric_manifest.csv
+
+# internal team guides, eval prep notes, slide prompts (not part of the project)
+docs/*guide*.pdf
+docs/mid_eval.md
+docs/ppt_prompt.md
+
+# raw data archives and machine-specific manifests / tag dumps
+*.zip
+*.tar
+*.tar.gz
+data/*.csv
+genre_tags.csv
+real_songs.csv
+
+# local environments
+.venv-win/
+
+# private report drafting notes
+REPORT_SKELETON.md

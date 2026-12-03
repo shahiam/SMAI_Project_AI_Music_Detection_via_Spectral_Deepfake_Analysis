@@ -37,7 +37,7 @@ FILTER_TAPS = 255  # odd -> symmetric FIR, zero delay with mode="same"
 # "esoteric" = the 48 kHz format of the esoteric model's clips (esoteric/prepare_clips.py), same chain.
 PRESETS = {
     "sonics": (SAMPLE_RATE, MP3_KBPS, LOWPASS_HZ),
-    "esoteric": (48_000, 128, 16_000.0),
+    "esoteric": (48_000, 128, 15_000.0),  # 15 kHz: clips rebuilt with --lowpass 15000 (Soham, 1 Dec)
 }
 
 
